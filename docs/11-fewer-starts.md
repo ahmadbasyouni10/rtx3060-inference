@@ -6,7 +6,7 @@ Not timed on the card yet. This page says what the timings before it showed, wha
 
 ## What the timings showed
 
-With Qwen3 0.6B from piece 9 the engine wrote 212 tokens per second, so 4.7 ms per token. The weights are 0.35 GB. At 314 GB/s, reading them takes 1.1 ms. Where do the other 3.6 ms go?
+With Qwen3 0.6B from piece 9 the engine wrote 212 tokens per second, so 4.7 ms per token (a first run, with other programs open). The weights are 0.35 GB. At 314 GB/s, reading them takes 1.1 ms. Where do the other 3.6 ms go?
 
 `bench.mat_vec` on the 3060 points at the size of each piece of work:
 
