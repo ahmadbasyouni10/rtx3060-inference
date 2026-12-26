@@ -30,3 +30,19 @@ A `.safetensors` file has three parts:
 The data is **BF16**: the top 16 bits of a float32, so the same range with less precision. Shifting left by 16 converts it back exactly.
 
 The file is memory mapped, so opening it is instant and the disk is read only when a matrix is used.
+
+## Commands I ran
+
+```
+$ python -m engine.model_file
+...
+  model.layers.0.mlp.up_proj.weight                      3072 x 1024
+...
+596,049,920 weights in total
+
+$ python -m unittest discover tests
+Ran 2 tests
+OK
+```
+
+The tests write a tiny file with known numbers and read it back, so they need no download.
