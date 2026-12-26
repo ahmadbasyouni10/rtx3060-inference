@@ -15,7 +15,7 @@ So `engine/gguf.py` rewrites the file itself: every matrix becomes Q4_K and ever
 - `GgufFile` reads the description, the index and the numbers. It offers the same functions as `ModelFile`, so the rest of the engine does not know the difference.
 - `restore_six_bit` unpacks Q6_K.
 - `convert` writes the new file.
-- **All matrices are 4-bit now.** Until piece 8 the embedding matrix was BF16: 311 MB to read for every written token, more than all the 4-bit layers together. The finding came from the thread that is looking for larger speedups. It is 88 MB now, and `mat_vec` does the scoring.
+- **All matrices are 4-bit now.** Until piece 8 the embedding matrix was BF16: 311 MB to read for every written token, more than all the 4-bit layers together. It is 88 MB now, and `mat_vec` does the scoring.
 - Larger models have a separate output matrix, and 4 query heads per key/value head instead of 2. Both are handled.
 
 Qwen3 8B takes about 4.6 GB for the weights and 0.6 GB for a KV cache of 4,096 tokens.
