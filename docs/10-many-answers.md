@@ -92,22 +92,22 @@ Build b12973 on Windows, the same card and the same Q4_K file from piece 9. One 
 
 | Prompt | Streams | This engine | llama.cpp, default | llama.cpp, `LLAMA_KV_ROWS_DISABLE=1` | Against its best run |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 32 | 3,105, 3,104 | 2,855, 2,851 | **4,409**, 4,359 | 0.70x |
-| 512 | 128 | **8,758, 8,766** | 3,485, 3,488 | 4,520, 4,889 | 1.8x |
-| 512 | 256 | **10,443, 10,432** | 3,775, 3,773 | 3,648, 3,855 | 2.7x |
-| 2,048 | 32 | 2,540, 2,530 | 1,498, 1,496 | 3,730, **3,970** | 0.64x |
-| 2,048 | 128 | **6,994, 6,968** | 1,668, 1,668 | 3,732, 4,537 | 1.5x |
-| 2,048 | 256 | **8,083, 8,073** | 1,733, 1,732 | 3,289, 3,602 | 2.2x |
-| 4,096 | 32 | 2,042, 2,037 | 940, 940 | 3,405, **3,624** | 0.56x |
-| 4,096 | 128 | **5,478, 5,469** | 998, 1,000 | 4,094, 4,157 | 1.3x |
-| 4,096 | 256 | **6,193, 6,184** | 1,022, 1,023 | 3,206, 3,365 | 1.8x |
+| 512 | 32 | 3,105, 3,104 | 2,855, 2,851 | **4,398, 4,396** | 0.71x |
+| 512 | 128 | **8,758, 8,766** | 3,485, 3,488 | 4,941, 4,926 | 1.8x |
+| 512 | 256 | **10,443, 10,432** | 3,775, 3,773 | 3,901, 3,884 | 2.7x |
+| 2,048 | 32 | 2,540, 2,530 | 1,498, 1,496 | **4,063, 4,059** | 0.63x |
+| 2,048 | 128 | **6,994, 6,968** | 1,668, 1,668 | 4,610, 4,594 | 1.5x |
+| 2,048 | 256 | **8,083, 8,073** | 1,733, 1,732 | 3,683, 3,665 | 2.2x |
+| 4,096 | 32 | 2,042, 2,037 | 940, 940 | **3,683, 3,675** | 0.55x |
+| 4,096 | 128 | **5,478, 5,469** | 998, 1,000 | 4,237, 4,227 | 1.3x |
+| 4,096 | 256 | **6,193, 6,184** | 1,022, 1,023 | 3,405, 3,410 | 1.8x |
 
 **With 128 or 256 streams this engine is 1.3 to 2.7 times as fast as the best llama.cpp run. With 32 it is slower**, because the big multiply always works on 128 tokens and 32 streams pay for all of them.
 
 Read this with care:
 
 - Against the default setting the largest ratio would be 6.1x, but that compares with a setting that reads the prompt once per stream.
-- A browser used the GPU now and then during the llama.cpp runs with the variable set, and they differ by up to 22%. A quiet run could be a little faster.
+- The runs with the variable set are from a quiet card, and each pair is within 0.5%.
 - llama.cpp's benchmark feeds random tokens and does not sample. It copies all scores to the CPU at each step. This engine samples on the GPU.
 - Separate caches (`-no-kvu`) were slower still: 2,046 with 512 tokens and 32 streams, 925 with 2,048.
 - This is one small model and one shared prompt. It says nothing about a single answer.
