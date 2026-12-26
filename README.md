@@ -1,15 +1,29 @@
 # rtx3060-inference
 
-A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It can open a model file and turn text into tokens.
+A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It answers questions with Qwen3 0.6B on the CPU. The GPU comes next.
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 python download.py                      # Qwen3 0.6B, 1.5 GB, once
-python -m engine.model_file             # list what is inside
-python -m engine.tokenizer "any text"   # see its tokens
+python generate.py "What is a GPU?"
 python -m unittest discover tests
+```
+
+## How a question becomes an answer
+
+```
+"What is a GPU?"
+      |   engine/tokenizer.py     text -> token numbers
+      v
+[3838, 374, 264, 22670, 30]
+      |   engine/reference.py    28 layers of attention and MLP
+      v
+one score for each of 151,936 possible next tokens
+      |   generate.py             take the highest score, add it to the text, repeat
+      v
+"A GPU is ..."
 ```
 
 ## Pieces
@@ -20,7 +34,7 @@ Each one is a pull request with its own readme.
 | --- | --- | --- |
 | 1 | [Open the model file](docs/1-model-file.md) | done |
 | 2 | [Text to tokens and back](docs/2-tokenizer.md) | done |
-| 3 | The whole model on the CPU, as the answer key | |
+| 3 | [The whole model on the CPU, as the answer key](docs/3-reference.md) | done |
 | 4 | Shrink the weights to 4 bits | |
 | 5 | The prompt-reading kernel: matrix x matrix | |
 | 6 | The whole model on the GPU | |
