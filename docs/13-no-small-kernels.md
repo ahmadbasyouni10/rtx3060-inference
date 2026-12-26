@@ -2,7 +2,7 @@
 
 **Code:** `mat_vec_add`, `norm_mat_vec`, `norm_mat_vec_gated` in `engine/kernels/mat_vec.cu`, `attention_step` in `attention.cu`, `engine/one_token.py`. **Run:** `python measure.py --speed --parts` (needs the RTX 3060)
 
-Not timed on the card yet.
+On the 3060 this alone took Qwen3 8B from 63.9 to 64.3 written tokens per second, in a single run. That is much less than I had hoped for. Piece 14 found the larger loss.
 
 ## The problem
 
@@ -51,9 +51,6 @@ These ran on the emulator. `test_one_token` compares the new multiplies with num
 
 I also compiled them for the 3060. The multiplies move no registers to memory. My first version of `norm_mat_vec` multiplied by the scale inside its inner loop, which more than doubled the instructions. That is why `mat_vec_add` prepares `x * scale` instead.
 
-**Not done yet:** the 3060. These are the commands for it:
+## On the 3060
 
-```
-REAL_GPU=1 python -m unittest tests.test_one_token tests.test_gpu_model
-python measure.py --speed --parts --model qwen3-8b-q4k.gguf
-```
+`python measure.py --speed` with Qwen3 8B, one run: writing 64.3 tokens per second, against 63.9 with piece 12. The first idea, that the memory idles during small kernels, was right in direction but too large in size: 109 kernels less per token saved about 0.1 ms, close to the 1 µs that `bench.starts` gives for each kernel in a graph.

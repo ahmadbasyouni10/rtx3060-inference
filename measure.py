@@ -67,6 +67,7 @@ def speed(gpu, tokens):
 
 def inside_graph(gpu, again=50):
     """Milliseconds per written token for each kind of step, without waits: every step is repeated in a graph of its own."""
+    gpu.gpu.write(gpu.tokens, np.array([1, 512], np.int32))  # a token and its position, 512
     gpu, starts, spent = gpu.gpu, gpu.one_token.starts, collections.Counter()
     gpu.time(lambda: gpu.start(starts[1]))  # warms the card up
     seen = {}
