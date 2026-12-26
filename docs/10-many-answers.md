@@ -1,0 +1,66 @@
+# Piece 10: many answers from one prompt
+
+**Code:** `engine/many.py`, the last kernels in `engine/kernels/attention.cu` and `steps.cu`. **Run:** `python -m bench.many --parts --blocks` (needs the RTX 3060)
+
+Not timed on the card yet. Every speed marked "expected" is arithmetic. A **stream** is one answer being written.
+
+## Where a 10x can come from
+
+Card: 314 GB/s measured memory bandwidth, 57,000 G multiply-adds/s measured tensor core peak (8-bit), 12 GB. Model: Qwen3 0.6B. Its layers have 440 million weights and its output matrix 156 million, 0.35 GB together at 4.75 bits each.
+
+| Idea | 10x of what | Verdict |
+| --- | --- | --- |
+| Tune the big multiply further | our multiply | No. It runs at about 40% of peak, so 2.5x at most |
+| Faster writing for one user | tokens/s of one stream | No. Reading 0.35 GB per token caps it near 900 tokens/s, for any engine |
+| Guess tokens ahead (speculative decoding) | tokens/s of one stream | Only on text that repeats itself, such as code edits. llama.cpp already has 12 variants |
+| Reuse an already read prompt (prefix cache) | time to first token of a repeated prompt | Yes, far over 10x, but llama.cpp does it by default. Worth having, not worth posting |
+| Many streams per pass over the weights (batching) | total tokens/s against one stream | Yes, but llama.cpp and vLLM do it too. Also our engine already pays for 128 tokens per step, so comparing with our own single stream would flatter us |
+| **Many streams that also share one read of the prompt** | total tokens/s against streams that each read the prompt | **Candidate.** The rest of this page |
+
+## The problem batching leaves behind
+
+With 128 streams, the weights are read once per step instead of 128 times. The KV cache is not. One token's keys and values are 28 layers x 8 heads x 128 numbers x 2 (K and V) x 2 bytes = 115 KB. With a 2,048-token prompt, every stream reads 235 MB per step, and 128 streams read 30 GB. At 314 GB/s that is **96 ms per step**, against about 3.5 ms for all the weight multiplies.
+
+If the 128 streams continue the same prompt, those are 128 reads of the same 235 MB.
+
+## How the code works
+
+Piece 8 keeps a running softmax: the maximum `m`, the sum `l` and the weighted values `o`. It can stop and continue, so attention is split in two:
+
+1. `attention_own`: each stream goes over its own tokens and leaves its `m`, `l` and `o` behind. The keys are different for every stream, so memory is the limit, as in `attention_one`.
+2. `attention_shared`: all streams continue over the prompt together, as in `attention_many`.
+
+- **Matrix times vector becomes matrix times matrix.** For one stream, `K q` uses each key once. A block of 8 warps holds 64 streams x 2 query heads, so `K Qᵀ` uses each key 128 times. The limit moves from memory to the tensor cores, and 128 streams read the prompt twice per step instead of 128 times.
+- **The same code as pieces 7 and 8.** `one_query` and `many_queries` are templates now, and the old kernels are two of their versions. The only change inside a step is the mask: tokens of one text may each see one position more than the one before, but streams all see the whole prompt.
+- **`choose` samples on the GPU.** Adding Gumbel noise, `-log(-log(u))` with `u` random between 0 and 1, to the scores and taking the largest is an exact draw from the softmax. Tokens never visit the CPU, so it can queue kernels ahead.
+
+Expected with a 2,048-token prompt and 128 streams: roughly 8 to 15 ms per step against about 105 ms, so 7 to 13x. The unknown is the cost of starting about 600 kernels per step under WSL.
+
+## What it is 10x of, and what it is not
+
+- **It is not a new idea.** Hydragen (Juravsky et al., 2024) reports up to 32x over vLLM on large A100 machines, PAT (2025) up to 21.5x over FlashAttention on attention alone. FlashInfer has a kernel for it. This is a version for one 3060.
+- **llama.cpp already has half of it.** With `--kv-unified` it stores the shared prompt once and attends in one multiply over the whole cache. But every stream then also scores the other streams' tokens and masks them out: 2,048 + 128 x 64 positions halfway through, instead of 2,048 + 64. So the gain against llama.cpp should be smaller than against separate reads. That comparison decides if this is worth posting.
+- **It does nothing for one user with one answer.** It is for 128 samples of one question, many questions about one document, or many users behind one system prompt.
+- All streams are the same length here, and finished ones keep running.
+- Written tokens go through the prompt kernel, which rounds activations to 8 bits. With one stream the engine does not round them.
+
+## Commands I ran
+
+```
+$ python -m unittest tests.test_many
+Ran 7 tests
+OK
+```
+
+These ran on the emulator. They compare attention with numpy within 0.2% for 1, 2 and 4 heads per cache, all three block sizes and blocks that are partly empty. They also run a tiny random model, where each stream has to match the engine reading the same text alone. The tests of the other pieces still pass.
+
+I also compiled the kernels for the 3060. `attention_own` has to move some registers to memory at the limit of 128, about as many as `attention_one` before this piece.
+
+**Not done yet:** timing on the 3060, against llama.cpp with the same file from piece 9 and the prompt shared there too:
+
+```
+python -m bench.many --speed --parts --blocks --model qwen3-0.6b-q4k.gguf
+llama-batched-bench -m qwen3-0.6b-q4k.gguf -ngl 99 -fa on -b 2048 -ub 512 -c 40960 -kvu -pps -npp 512,2048,4096 -ntg 128 -npl 1,32,128,256
+```
+
+Compare with llama.cpp's `S_TG t/s`. It does not sample there, but it copies all scores to the CPU at each step, which its usual setup does too.
