@@ -93,10 +93,12 @@ def speed(many, tokens):
 
 
 def blocks(many, tokens):
-    print("\nBlock size of attention_shared, 2048-token prompt, 128 streams")
-    for many.warps in 4, 8, 16:
-        print(f"  {many.warps:2} warps {rate(many, tokens[:2048], 128, True):8.0f} tokens/s")
-    many.warps = 8
+    usual = many.warps
+    for size, streams in (2048, 128), (4096, 256):
+        print(f"\nBlock size of attention_shared, {size}-token prompt, {streams} streams")
+        for many.warps in 4, 8, 16:
+            print(f"  {many.warps:2} warps {rate(many, tokens[:size], streams, True):8.0f} tokens/s")
+    many.warps = usual
 
 
 def parts(many, tokens):
