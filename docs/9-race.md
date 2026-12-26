@@ -36,9 +36,15 @@ OK
 
 I then loaded the converted file in llama.cpp on the CPU (llama-cpp-python 0.3.38). It accepted the file and wrote the same 16 tokens as my CPU engine for that question. The scores for the first token have a correlation of 0.997. They are not identical because llama.cpp also rounds the activations.
 
+## On the 3060
+
+Qwen3 8B answers sensibly on the card. For the 0.6B model, `measure.py` compares next-token scores between the GPU and the CPU engine on three questions, with correlations of 0.998, 0.995 and 0.998.
+
+On the second question the two engines picked different tokens: `Here` on the GPU and `Sure` on the CPU, which the CPU scores only 0.28 apart. I checked whether the kernel's rounding of activations to 8 bits explains it. With that rounding added to the CPU engine, tiny changes to the input (1 part in 2,000) moved the gap between the two tokens from -0.27 to +0.61, and `Here` won in 2 of 10 runs. The correlations fell to between 0.995 and 0.998. Without the rounding, the same changes moved nothing. The GPU's gap of -0.23 is inside that range, so this is a near-tie that rounding can tip and not a sign of a wrong kernel. llama.cpp also has these two within 0.11 of each other.
+
 ## The race
 
-**Not run yet.** The rules: the same file, the same card, the same operating system for both if possible, no other program using the GPU, and each engine run twice. llama.cpp runs with its own Flash Attention switched on.
+**Results are not in yet.** The rules: the same file, the same card, the same operating system for both if possible, no other program using the GPU, and each engine run twice. llama.cpp runs with its own Flash Attention switched on.
 
 ```
 llama-bench -m qwen3-0.6b-q4k.gguf -ngl 99 -fa 1 -p 512,2048 -n 128

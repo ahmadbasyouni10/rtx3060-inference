@@ -23,14 +23,16 @@ QUESTIONS = "What is a GPU?", "Write a Python function that reverses a string.",
 
 
 def compare(gpu, tokenizer, path):
-    """The GPU also rounds activations to 8 bits, so the scores are close and not equal."""
+    """The GPU also rounds activations to 8 bits, so the scores are close and not equal. A near-tie can come out differently."""
     cpu = Reference(open_model(path) if path.endswith(".gguf") else FourBitFile(path))
     for question in QUESTIONS:
         tokens = tokenizer.encode(chat_prompt(question))
         gpu.clear(), cpu.clear()
         a, b = gpu.forward(tokens), cpu.forward(tokens)
-        top = "same" if a.argmax() == b.argmax() else "DIFFERENT"
-        print(f"  correlation {np.corrcoef(a, b)[0, 1]:.5f}   {top} next token   {question}")
+        ours, theirs = int(a.argmax()), int(b.argmax())
+        top = "same next token" if ours == theirs else (
+            f"GPU {tokenizer.decode([ours])!r}, CPU {tokenizer.decode([theirs])!r}, which the CPU scores {b[theirs] - b[ours]:.2f} higher")
+        print(f"  correlation {np.corrcoef(a, b)[0, 1]:.5f}   {question}   {top}")
 
 
 def seconds(work, repeats=5):
