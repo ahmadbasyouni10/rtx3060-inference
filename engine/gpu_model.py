@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from engine.attention import Attention
 from engine.four_bit import quantize, to_strips
 from engine.gpu import Gpu
 from engine.mat_vec import mat_vec
@@ -47,8 +48,9 @@ class GpuModel:
         angle = np.outer(np.arange(context), speeds)
         self.turns = gpu.upload(np.stack([np.cos(angle), np.sin(angle)], -1).astype(np.float32))
 
-        size = self.kv_heads * context * self.head * 4
-        self.cache = [(gpu.empty(size), gpu.empty(size)) for _ in range(self.layers)]
+        self.flash = Attention(gpu, self.heads, self.kv_heads, context)
+        self.cache = [gpu.empty(self.flash.cache_bytes) for _ in range(self.layers)]
+        self.queries = gpu.empty(self.flash.query_bytes(CHUNK))
         heads, kv = self.heads * self.head, self.kv_heads * self.head
         widths = dict(x=self.hidden, normed=self.hidden, out=self.hidden, q=heads, k=kv, v=kv, mixed=heads, gate=self.wide, up=self.wide)
         self.buffer = {name: gpu.empty(CHUNK * width * 4) for name, width in widths.items()}
@@ -81,21 +83,16 @@ class GpuModel:
 
     def attention(self, layer, count):
         w, b, start = self.weights[layer], self.buffer, self.position
-        keys, values = self.cache[layer]
-        heads, kv = self.heads, self.kv_heads
         self.set_input(b["normed"], count, self.hidden)
-        for n, h in ("q", heads), ("k", kv), ("v", kv):
-            self.multiply(w[f"self_attn.{n}_proj"], b[n], count, h * self.head, self.hidden)
-
-        turns, here = self.turns + start * self.head * 4, start * self.head * 4  # both advance 128 floats per position
-        self.step("norm_rotate", ceil(count * heads, 8), b["q"], w["self_attn.q_norm"], turns, b["q"], count, heads, 1, heads, self.eps)
-        self.step("norm_rotate", ceil(count * kv, 8), b["k"], w["self_attn.k_norm"], turns, keys + here, count, kv, self.context, 1, self.eps)
-        self.step("store_values", ceil(count * kv, 8), b["v"], values + here, count, kv, self.context)
-        shared = (4 + self.head + start + count) * 4
-        self.step("attention_direct", count * heads, b["q"], keys, values, b["mixed"], heads, kv, self.context, start, threads=128, shared=shared)
-
-        self.set_input(b["mixed"], count, heads * self.head)
-        self.multiply(w["self_attn.o_proj"], b["out"], count, self.hidden, heads * self.head)
+        for n, heads in ("q", self.heads), ("k", self.kv_heads), ("v", self.kv_heads):
+            self.multiply(w[f"self_attn.{n}_proj"], b[n], count, heads * self.head, self.hidden)
+        turns = self.turns + start * self.head * 4  # a cosine and a sine for every two of the 128 numbers
+        self.flash.store(b["q"], b["k"], b["v"], w["self_attn.q_norm"], w["self_attn.k_norm"], turns,
+                         self.queries, self.cache[layer], count, start, self.eps)
+        self.flash.run(self.queries, self.cache[layer], b["mixed"], count, start)
+        width = self.heads * self.head
+        self.set_input(b["mixed"], count, width)
+        self.multiply(w["self_attn.o_proj"], b["out"], count, self.hidden, width)
 
     def feed_forward(self, layer, count):
         w, b = self.weights[layer], self.buffer

@@ -13,6 +13,24 @@ __device__ __forceinline__ void mma(int (&c)[4], u32 a0, u32 a1, u32 b) {
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(b));
 }
+// The same in floating point: C[16x8] += A[16x16] * B[16x8], FP16 in, FP32 out. c is spread as above. Each word of a and b
+// holds two numbers, `i` is 0 or 1:
+//   a.x: A[lane/4    ][2*(lane%4) + i]     a.z: A[lane/4    ][2*(lane%4) + 8 + i]     b0: B[2*(lane%4) + i    ][lane/4]
+//   a.y: A[lane/4 + 8][2*(lane%4) + i]     a.w: A[lane/4 + 8][2*(lane%4) + 8 + i]     b1: B[2*(lane%4) + 8 + i][lane/4]
+__device__ __forceinline__ void mma(float (&c)[4], const uint4& a, u32 b0, u32 b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float from_half(unsigned short v) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(v));
+    return f;
+}
+__device__ __forceinline__ unsigned short to_half(float v) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+    return h;
+}
 // Copies 16 bytes from VRAM to shared memory without waiting for the data to arrive.
 __device__ __forceinline__ void copy_async(uint4* shared, const uint4* global) {
     u32 s = (u32)__cvta_generic_to_shared(shared);
@@ -37,6 +55,9 @@ __device__ __forceinline__ float max_over(float v, int lanes) {
     for (int step = lanes / 2; step; step /= 2) v = fmaxf(v, shuffle(v, (threadIdx.x % 32) ^ step));
     return v;
 }
+
+// Two FP16 numbers in one word, the form in which the tensor cores take them.
+__device__ __forceinline__ u32 two_halves(float first, float second) { return to_half(first) | (u32)to_half(second) << 16; }
 
 #define K_SB 256        // weights per ggml super-block
 #define ROWS_STRIP 32   // rows per weight strip, two tensor core tiles

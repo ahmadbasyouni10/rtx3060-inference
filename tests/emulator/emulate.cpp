@@ -26,6 +26,8 @@ struct alignas(16) uint4 { u32 x, y, z, w; };
 struct float2 { float x, y; };
 struct alignas(16) float4 { float x, y, z, w; };
 static float2 make_float2(float x, float y) { return {x, y}; }
+static float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
+static int min(int a, int b) { return a < b ? a : b; }
 struct Dim { int x; };
 static Dim threadIdx, blockIdx, blockDim;
 static float __int_as_float(int v) { float f; memcpy(&f, &v, 4); return f; }
@@ -35,8 +37,8 @@ static std::vector<Thread> threads;
 static ucontext_t scheduler;
 static int current;
 enum { READY, BLOCK, WARP };
-static u32 swap[1024];  // values offered to the rest of the warp by shuffle
-struct Operands { int* c; u32 a0, a1, b; };
+static u32 offered[1024], swapped[1024];  // for shuffle: what each thread offers, and what its warp offered last time
+struct Operands { void* c; u32 a0, a1, b; uint4 a; u32 b1; bool real; };
 static Operands operands[1024];
 alignas(16) static char arena[128 * 1024];
 static uint4* shared_memory = (uint4*)arena;
@@ -53,14 +55,20 @@ static void mma(int (&c)[4], u32 a0, u32 a1, u32 b) {
     operands[current] = {c, a0, a1, b};
     wait(WARP);
 }
-// Between two waits of one warp nobody else writes swap, so every thread can read its partner's value.
+static void mma(float (&c)[4], const uint4& a, u32 b0, u32 b1) {
+    operands[current] = {c, 0, 0, b0, a, b1, true};
+    wait(WARP);
+}
+static float from_half(unsigned short v) { _Float16 h; memcpy(&h, &v, 2); return h; }
+static unsigned short to_half(float v) { const _Float16 h = (_Float16)v; unsigned short bits; memcpy(&bits, &h, 2); return bits; }
+// `swapped` changes only when the whole warp waits again, so every thread can still read its partner's value.
 template <typename T>
 static T shuffle(T v, int lane) {
     const int me = current;
-    memcpy(&swap[me], &v, 4);
+    memcpy(&offered[me], &v, 4);
     operands[me].c = nullptr;
     wait(WARP);
-    memcpy(&v, &operands[me - me % 32 + lane].a0, 4);
+    memcpy(&v, &swapped[me - me % 32 + lane], 4);
     return v;
 }
 // Copies land as late as the rules allow: when their thread waits for them. Reading too early gives a wrong answer.
@@ -80,12 +88,32 @@ static void copy_wait() {
     }
 }
 
-// The operand layout below follows the PTX manual and matches tile<16,8> and tile<8,8> in llama.cpp's mma.cuh.
+static void tensor_core_fp16(int warp) {
+    float A[16][16], B[16][8];
+    for (int lane = 0; lane < 32; ++lane) {
+        const Operands& o = operands[warp * 32 + lane];
+        const u32 a[4] = {o.a.x, o.a.y, o.a.z, o.a.w}, b[2] = {o.b, o.b1};
+        for (int i = 0; i < 2; ++i) {
+            const int at = 2 * (lane % 4) + i;
+            for (int w = 0; w < 4; ++w) A[lane / 4 + w % 2 * 8][at + w / 2 * 8] = from_half(a[w] >> (16 * i));
+            for (int w = 0; w < 2; ++w) B[at + w * 8][lane / 4] = from_half(b[w] >> (16 * i));
+        }
+    }
+    for (int lane = 0; lane < 32; ++lane)
+        for (int l = 0; l < 4; ++l) {
+            float dot = 0;
+            for (int k = 0; k < 16; ++k) dot += A[lane / 4 + 8 * (l / 2)][k] * B[k][2 * (lane % 4) + l % 2];
+            ((float*)operands[warp * 32 + lane].c)[l] += dot;
+        }
+}
+
+// The integer layout follows the PTX manual and matches tile<16,8> and tile<8,8> in llama.cpp's mma.cuh.
 static void tensor_core(int warp) {
     if (!operands[warp * 32].c) {  // a shuffle: publish what the warp offered
-        for (int i = 0; i < 32; ++i) operands[warp * 32 + i].a0 = swap[warp * 32 + i];
+        for (int i = 0; i < 32; ++i) swapped[warp * 32 + i] = offered[warp * 32 + i];
         return;
     }
+    if (operands[warp * 32].real) return tensor_core_fp16(warp);
     int8_t A[16][16], B[16][8];
     for (int lane = 0; lane < 32; ++lane) {
         const Operands& o = operands[warp * 32 + lane];
@@ -100,13 +128,15 @@ static void tensor_core(int warp) {
             const int row = lane / 4 + 8 * (l / 2), col = 2 * (lane % 4) + l % 2;
             int dot = 0;
             for (int k = 0; k < 16; ++k) dot += A[row][k] * B[k][col];
-            operands[warp * 32 + lane].c[l] += dot;
+            ((int*)operands[warp * 32 + lane].c)[l] += dot;
         }
 }
 
 #include "../../engine/kernels/prefill.cu"
 #include "../../engine/kernels/mat_vec.cu"
 #include "../../engine/kernels/steps.cu"
+#undef WARPS
+#include "../../engine/kernels/attention.cu"
 
 static std::function<void()> body;
 static void entry() { body(); threads[current].done = true; swapcontext(&threads[current].context, &scheduler); }
@@ -161,7 +191,9 @@ extern "C" int emulate(const char* name, int blocks, int threads, int shared, vo
     const std::string n = name;
 #define KERNEL(k) if (n == #k) { run(blocks, threads, prepare(k, args)); return overflow ? 2 : 0; }
     KERNEL(quantize_fine) KERNEL(quantize_super) KERNEL(mul_mat_i2f) KERNEL(mul_mat_super)
-    KERNEL(mat_vec) KERNEL(embed) KERNEL(rms_norm) KERNEL(norm_rotate) KERNEL(store_values)
-    KERNEL(attention_direct) KERNEL(apply_gate) KERNEL(add) KERNEL(score)
+    KERNEL(mat_vec) KERNEL(embed) KERNEL(rms_norm)
+    KERNEL(apply_gate) KERNEL(add) KERNEL(score)
+    KERNEL(store_queries) KERNEL(store_keys) KERNEL(store_values)
+    KERNEL(attention_many) KERNEL(attention_one)
     return 1;
 }
