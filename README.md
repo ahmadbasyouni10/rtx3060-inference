@@ -52,5 +52,5 @@ Each one is a pull request with its own readme.
 | 10 | [Many answers from one prompt](docs/10-many-answers.md) | timed, llama.cpp comparison next |
 | 11 | [Start fewer kernels per token](docs/11-fewer-starts.md) | done |
 | 12 | [One call per token](docs/12-one-graph.md) | done |
-| 14 | [Every byte counts: a tighter weight layout](docs/14-tight-weights.md) | ready to time |
+| 14 | [Every byte counts: a tighter weight layout](docs/14-tight-weights.md) | done |
 | 13 | [No small kernels between the big ones](docs/13-no-small-kernels.md) | done |

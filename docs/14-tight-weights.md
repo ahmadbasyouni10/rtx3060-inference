@@ -2,7 +2,7 @@
 
 **Code:** `Scales` and `RowScales` in `engine/kernels/common.h`, `to_strips` in `engine/four_bit.py`. **Run:** `python measure.py --speed --parts` (needs the RTX 3060)
 
-Not timed on the card yet.
+On the 3060, Qwen3 8B now writes about as fast as llama.cpp: 66 to 70 tokens per second, against 68.6. Qwen3 0.6B writes 545, against 407.
 
 ## The problem
 
@@ -45,9 +45,19 @@ OK
 
 These ran on the emulator, and all of them read weights through the new layout.
 
-**Not done yet:** the 3060. These are the commands for it:
+## On the 3060
 
-```
-REAL_GPU=1 python -m unittest tests.test_one_token tests.test_mat_vec tests.test_prefill tests.test_gpu_model
-python measure.py --speed --parts --model qwen3-8b-q4k.gguf
-```
+`measure.py --speed` and `llama-bench` in turns, same files, nothing else heavy on the GPU. Tokens per second, mine in WSL and llama.cpp on Windows:
+
+| | This engine, run 1 and 2 | llama.cpp, run 1 and 2 |
+| --- | --- | --- |
+| Qwen3 8B, write 128 | 68.8, 65.7 | 68.6, 68.6 |
+| Qwen3 8B, read 512 | **2,658**, **2,541** | 2,264, 2,244 |
+| Qwen3 8B, read 2,048 | **2,495**, **2,381** | 2,178, 2,181 |
+| Qwen3 0.6B, write 128 | **546**, **544** | 406, 407 |
+| Qwen3 0.6B, read 512 | **18,717**, **18,689** | 17,565, 17,527 |
+| Qwen3 0.6B, read 2,048 | 16,104, 16,085 | **17,111**, **17,041** |
+
+A third run of the 8B wrote 69.5. The run with 65.7 was slower at reading too, so something may have disturbed it. Until that is repeated, 8B writing is a tie.
+
+I expected no change in reading prompts, but the big multiply takes about 3% longer (159 ms instead of 155 for 512 tokens). Unpacking the scales is not free after all when arithmetic is the limit.
