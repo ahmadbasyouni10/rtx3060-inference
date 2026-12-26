@@ -2,6 +2,7 @@
 
 python -m bench.many                       answers, then speed. Needs about 6 GB of free memory on the card
 python -m bench.many --parts --blocks      also where the time of one step goes, and other block sizes
+python -m bench.many --shapes             the time of each multiply for each shape of block
 python -m bench.many --speed --model file.gguf    only speed, for llama.cpp's model files
 """
 
@@ -15,6 +16,7 @@ import numpy as np
 from engine.four_bit import FourBitFile, restore
 from engine.gpu import check
 from engine.many import Many
+from engine.prefill import SHAPES, multiply_few
 from engine.reference import Reference
 from engine.tokenizer import Tokenizer, chat_prompt
 from generate import DEFAULT, END, open_model
@@ -33,7 +35,6 @@ def answers(many, tokenizer, path):
 
     # Every stream now reads the same text, the one that stream 0 writes when it always takes the best token. The scores are
     # compared at each step and not the texts: after one near-tie that falls the other way, two texts have nothing in common.
-    many.rewind()
     text = many.write(WRITE, temperature=0)[0].tolist()
     together, apart = (scores_along(many, prompt, text, way) for way in (True, False))
     compare(tokenizer, "prompt read together against read by each stream", together, apart)
@@ -51,7 +52,7 @@ def scores_along(many, prompt, text, together):
     rows = []
     for token in text:
         many.gpu.write(many.next, np.full(128, token, np.int32))
-        many.advance(many.next)
+        many.advance()
         rows.append(many.gpu.download(many.all_scores, many.vocabulary))
     everything = many.gpu.download(many.all_scores, (128, many.vocabulary))
     if not (everything == everything[0]).all():
@@ -76,7 +77,6 @@ def rate(many, prompt, streams, together, repeats=3):
     many.write(4)
     times = []
     for seed in range(repeats):
-        many.rewind()
         start = time.perf_counter()
         many.write(WRITE, seed=seed)  # ends with a download, so the GPU has finished
         times.append(time.perf_counter() - start)
@@ -101,32 +101,47 @@ def blocks(many, tokens):
     many.warps = usual
 
 
+def shapes(many):
+    """Each matrix of one layer and the output matrix, for few and many streams. The engine takes the shape with the lowest cost()."""
+    w, b, gpu, attention = many.weights[0], many.buffer, many.gpu, many.heads * many.head
+    matrices = [("q, k, v", w["self_attn.q_proj"], attention + 2 * many.kv_heads * many.head, many.hidden),
+                ("o", w["self_attn.o_proj"], many.hidden, attention), ("gate, up", w["mlp.gate_proj"], 2 * many.wide, many.hidden),
+                ("down", w["mlp.down_proj"], many.hidden, many.wide), ("output", many.output, many.vocabulary, many.hidden)]
+    print("\nMicroseconds per multiply, by rows x columns of one block. * is the engine's choice")
+    print("  matrix     streams " + "".join(f"{f'{s.rows}x{s.columns}':>10}" for s in SHAPES))
+    for name, weights, rows, columns in matrices:
+        for streams in 32, 64, 128, 256:
+            choice = min(SHAPES, key=lambda s: s.cost(streams, rows))
+            out = many.all_scores if rows == many.vocabulary else b["q"]
+            line = ""
+            for shape in SHAPES:
+                time_ = gpu.time(lambda: multiply_few(gpu, weights, many.rounded, out, streams, rows, columns, shape))
+                line += f"{time_ * 1e3:9.0f}{'*' if shape is choice else ' '}"
+            print(f"  {name:10} {streams:7} {line}", flush=True)
+
+
 def parts(many, tokens):
-    """Waits after every kernel, which adds overhead. Read these as shares."""
-    launch, wait = many.gpu.launch, lambda: check(many.gpu.cu.cuCtxSynchronize)
-    for together in True, False:
-        many.start(tokens[:2048], 128, together)
+    """One step as it runs, then its kernels one by one with a wait after each. The waits add time, so read those as shares."""
+    gpu, wait = many.gpu, lambda: check(many.gpu.cu.cuCtxSynchronize)
+    for streams in 32, 128:
+        many.start(tokens[:2048], streams)
         many.write(WRITE // 2)
-        spent, calls = collections.Counter(), collections.Counter()
-
-        def timed(file, name, *args):
-            start = time.perf_counter()
-            launch(file, name, *args)
-            wait()
-            spent[name] += time.perf_counter() - start
-            calls[name] += 1
-
+        kernels = many.recording.starts
         start = time.perf_counter()
-        many.advance(many.next)
+        for _ in range(32):
+            many.advance()
         queued = time.perf_counter() - start
         wait()
         whole = time.perf_counter() - start
-        many.gpu.launch = timed
-        many.advance(many.next)
-        many.choose(1, 0.7, 0)
-        many.gpu.launch = launch
-        print(f"\n  one step, 128 streams, 2048-token prompt read {'together' if together else 'by each stream'}: {whole * 1e3:.2f} ms")
-        print(f"  the CPU took {queued * 1e3:.2f} ms to queue it. With a wait after each of {sum(calls.values())} kernels: {sum(spent.values()) * 1e3:.2f} ms")
+        spent, calls = collections.Counter(), collections.Counter()
+        for kernel in kernels:
+            start = time.perf_counter()
+            gpu.start(kernel)
+            wait()
+            spent[kernel.name] += time.perf_counter() - start
+            calls[kernel.name] += 1
+        print(f"\n  one step, {streams} streams, 2048-token prompt: {whole / 32 * 1e3:.2f} ms, of which the CPU was busy {queued / 32 * 1e3:.2f} ms")
+        print(f"  with a wait after each of {len(kernels)} kernels: {sum(spent.values()) * 1e3:.2f} ms")
         for name, seconds in spent.most_common():
             print(f"    {name:18}{calls[name]:4} x {seconds * 1e3:9.2f} ms")
 
@@ -135,6 +150,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--parts", action="store_true")
     parser.add_argument("--blocks", action="store_true")
+    parser.add_argument("--shapes", action="store_true")
     parser.add_argument("--speed", action="store_true", help="skip the comparison with the CPU")
     parser.add_argument("--model", default=DEFAULT, help="a model folder or a .gguf file")
     args = parser.parse_args()
@@ -142,6 +158,8 @@ def main():
     if not args.speed:
         answers(many, Tokenizer(DEFAULT), args.model)
     tokens = np.random.default_rng(0).integers(0, 150000, 4096).tolist()  # speed does not depend on the words
+    if args.shapes:
+        shapes(many)
     if args.parts:
         parts(many, tokens)
     if args.blocks:

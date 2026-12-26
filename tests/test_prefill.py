@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from engine.four_bit import BLOCK, restore, to_strips
-from engine.prefill import I2F, SUPER, multiply, padded, round_activations
+from engine.prefill import I2F, SHAPES, SUPER, multiply, multiply_few, padded, round_activations
 from tests.emulated_gpu import test_gpu
 
 
@@ -57,6 +57,22 @@ class PrefillTest(unittest.TestCase):
         blocks = random_blocks(128, 512, np.random.default_rng(0))
         blocks["scales"], blocks["qs"] = 255, 255
         self.check(blocks, np.where(np.arange(128)[:, None] % 2, 1.0, -1.0).repeat(512, 1).astype(np.float32))
+
+    def test_small_blocks(self):
+        """Every block shape must give what mul_mat_super gives, to the last bit."""
+        gpu, rng, tokens, rows, columns = test_gpu(), np.random.default_rng(0), 40, 256, 512
+        weights = gpu.upload(to_strips(random_blocks(rows, columns, rng)))
+        x, rounded = gpu.empty(128 * columns * 4), gpu.empty(16 * columns // 256 * SUPER.rounded)
+        gpu.write(x, rng.standard_normal((tokens, columns)).astype(np.float32))
+        round_activations(gpu, x, rounded, tokens, columns)
+        results = []
+        for shape in SHAPES:
+            out = gpu.empty(128 * rows * 4)
+            multiply_few(gpu, weights, rounded, out, tokens, rows, columns, shape)
+            results.append(gpu.download(out, (tokens, rows)))
+        self.assertTrue(results[0].any())
+        for shape, result in zip(SHAPES[1:], results[1:]):
+            self.assertTrue((result == results[0]).all(), (shape.rows, shape.columns))
 
     def test_too_much_shared_memory(self):
         with self.assertRaises(RuntimeError):

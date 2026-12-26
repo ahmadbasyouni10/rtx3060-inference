@@ -56,3 +56,4 @@ Each one is a pull request with its own readme.
 | 14 | [Every byte counts: a tighter weight layout](docs/14-tight-weights.md) | done |
 | 15 | [Smaller blocks for the token-writing kernel](docs/15-smaller-blocks.md) | ready to time |
 | 16 | [Read prompts in fuller rounds](docs/16-fuller-rounds.md) | ready to time |
+| 17 | [A faster step for many answers](docs/17-faster-many-answers.md) | ready to time |

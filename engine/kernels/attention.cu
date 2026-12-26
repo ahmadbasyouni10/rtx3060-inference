@@ -141,27 +141,44 @@ __device__ __forceinline__ void store_one(const float* x, const float* q_scale, 
     }
 }
 
-// All three for a prompt. x is [token][all queries, then keys, then values][128], one warp per row of 128. `start` points to
-// the position of the first token.
-extern "C" __global__ void store_prompt(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
-                                        CacheStrip* cache, const int* start, int count, int kv_heads, int share, int strips, float eps) {
-    const int heads = kv_heads * share;
-    const Item item(x, heads + 2 * kv_heads);
-    if (item.token >= count) return;
-    const int position = *start + item.token, kind = item.head < heads ? 0 : 1 + (item.head - heads) / kv_heads;
+// One warp stores one row of 128: a query, a key or a value of one token. `cache` is the strip of cache head 0.
+__device__ __forceinline__ void store_row(const Item& item, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
+                                          CacheStrip* cache, int position, int count, int kv_heads, int share, int strips, float eps) {
+    const int heads = kv_heads * share, kind = item.head < heads ? 0 : 1 + (item.head - heads) / kv_heads;
     const int head = kind ? (item.head - heads) % kv_heads : item.head;
-    CacheStrip& to = cache[(size_t)head * strips + position / STRIP];  // for keys and values
+    CacheStrip& to = cache[kind ? (size_t)head * strips : 0];
     if (kind == 2) {
         for (int d = threadIdx.x % 32; d < HEAD; d += 32) *value_place(to, position, d) = to_half(item.x[d]);
         return;
     }
     const int groups = (count + STRIP - 1) / STRIP;
-    QueryStrip& query = queries[(head / share * groups + item.token / STRIP) * share + head % share];
-    const Rotated r(Item{0, head, item.x}, kind ? k_scale : q_scale, turns + position * (HEAD / 2), eps);
+    QueryStrip& query = queries[kind ? 0 : (head / share * groups + item.token / STRIP) * share + head % share];
+    const Rotated r(Item{0, head, item.x}, kind ? k_scale : q_scale, turns, eps);
     for (int j = 0; j < 4; ++j) {
         const int d = r.i + j % 2 + j / 2 * 64;
         *(kind ? key_place(to, position, d) : query_place(query, item.token, d)) = to_half(j < 2 ? r.a[j] : r.b[j - 2]);
     }
+}
+
+// All three for a prompt. x is [token][all queries, then keys, then values][128], one warp per row of 128. `start` points to
+// the position of the first token.
+extern "C" __global__ void store_prompt(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
+                                        CacheStrip* cache, const int* start, int count, int kv_heads, int share, int strips, float eps) {
+    const Item item(x, kv_heads * share + 2 * kv_heads);
+    if (item.token >= count) return;
+    const int position = *start + item.token;
+    store_row(item, q_scale, k_scale, turns + position * (HEAD / 2), queries, cache + position / STRIP, position, count, kv_heads, share, strips, eps);
+}
+
+// The same for one token of every stream. They are all at the same position, and each stream has a cache of its own:
+// [stream][cache head][strip].
+extern "C" __global__ void store_streams(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
+                                         CacheStrip* own, const Now* now, int streams, int kv_heads, int share, int strips, float eps) {
+    const Item item(x, kv_heads * share + 2 * kv_heads);
+    if (item.token >= streams) return;
+    own += (size_t)item.token * kv_heads * strips + now->length / STRIP;
+    turns += (now->prompt + now->length) * (HEAD / 2);
+    store_row(item, q_scale, k_scale, turns, queries, own, now->length, streams, kv_heads, share, strips, eps);
 }
 
 // ------------------------------------------------------------------------------------------------ many queries
@@ -313,7 +330,8 @@ extern "C" __global__ __maxnreg__(128) void attention_prompt(const QueryStrip* q
 // Every step multiplies the same 16 positions by all queries of the block, so the prompt is read once per block and not
 // once per stream. `count` is the number of streams. Blocks of the same cache head are launched next to each other.
 extern "C" __global__ __maxnreg__(128) void attention_shared(const QueryStrip* queries, const CacheStrip* prompt, float* out, const float2* state,
-                                                            int count, int kv_heads, int share, int strips, int prompt_length) {
+                                                            int count, int kv_heads, int share, int strips, const Now* now) {
+    const int prompt_length = now->prompt;
     if (blockDim.x == 128) many_queries<4, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
     if (blockDim.x == 256) many_queries<8, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
     if (blockDim.x == 512) many_queries<16, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
@@ -456,8 +474,9 @@ extern "C" __global__ __maxnreg__(128) void attention_step(const float* x, const
 // stream's own tokens and attention_shared does the prompt. With finish = 1, every stream also reads the prompt itself: the
 // baseline that attention_shared has to beat.
 extern "C" __global__ __maxnreg__(128) void attention_own(const QueryStrip* queries, const CacheStrip* prompt, const CacheStrip* own, float* out,
-                                                         float2* state, int streams, int kv_heads, int share, int strips, int prompt_length,
-                                                         int own_strips, int own_length, int finish) {
+                                                         float2* state, int streams, int kv_heads, int share, int strips, int own_strips,
+                                                         const Now* now, int finish) {
+    const int prompt_length = now->prompt, own_length = now->length + 1;  // the newest token is already in the cache
     const int stream = blockIdx.x / kv_heads, head = blockIdx.x % kv_heads, groups = (streams + STRIP - 1) / STRIP;
     queries += (size_t)(head * groups + stream / STRIP) * share;
     out += (size_t)blockIdx.x * share * HEAD;

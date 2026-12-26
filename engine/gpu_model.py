@@ -1,7 +1,6 @@
 """Piece 6: the model on the GPU. Same steps as reference.py, same answers up to rounding.
 
 All matrices are 4-bit. Reading a prompt is in prompt.py, writing one token at a time in one_token.py.
-The separate steps in this file, one kernel each, are for many answers at once (many.py).
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +12,7 @@ from engine.four_bit import to_strips
 from engine.gpu import Gpu
 from engine.mat_vec import mat_vec
 from engine.one_token import OneToken
-from engine.prefill import SUPER, multiply, round_activations
+from engine.prefill import SUPER
 from engine.prompt import ReadPrompt
 
 CHUNK = 512  # prompt tokens read at a time
@@ -85,52 +84,6 @@ class GpuModel:
     def clear(self):
         """Forget the conversation."""
         self.position = 0
-
-    def step(self, name, blocks, *args, threads=256, shared=0):
-        self.gpu.launch("steps.cu", name, blocks, threads, shared, *args)
-
-    def set_input(self, x, count, width):
-        """Choose the input of the next multiplies. The matrices that share an input share its rounding."""
-        round_activations(self.gpu, x, self.rounded, count, width)
-
-    def multiply(self, weights, out, count, rows, columns):
-        """out = weights x the input chosen last."""
-        multiply(self.gpu, weights, self.rounded, out, count, rows, columns)
-
-    def norm(self, x, scale, out, count):
-        self.step("rms_norm", count, x, scale, out, self.hidden, self.eps, shared=32)
-
-    def attention(self, layer, count):
-        w, b, start = self.weights[layer], self.buffer, self.position
-        self.set_input(b["normed"], count, self.hidden)
-        for n, heads in ("q", self.heads), ("k", self.kv_heads), ("v", self.kv_heads):
-            self.multiply(w[f"self_attn.{n}_proj"], b[n], count, heads * self.head, self.hidden)
-        turns = self.turns + start * self.head * 4  # a cosine and a sine for every two of the 128 numbers
-        self.flash.store(b["q"], b["k"], b["v"], w["self_attn.q_norm"], w["self_attn.k_norm"], turns,
-                         self.queries, self.cache[layer], count, start, self.eps)
-        self.flash.run(self.queries, self.cache[layer], b["mixed"], count, start)
-        width = self.heads * self.head
-        self.set_input(b["mixed"], count, width)
-        self.multiply(w["self_attn.o_proj"], b["out"], count, self.hidden, width)
-
-    def feed_forward(self, layer, count):
-        w, b = self.weights[layer], self.buffer
-        self.set_input(b["normed"], count, self.hidden)
-        self.multiply(w["mlp.gate_proj"], b["gate"], count, self.wide, self.hidden)
-        self.multiply(w["mlp.up_proj"], b["up"], count, self.wide, self.hidden)
-        self.step("apply_gate", ceil(count * self.wide, 256), b["gate"], b["up"], count * self.wide)
-        self.set_input(b["gate"], count, self.wide)
-        self.multiply(w["mlp.down_proj"], b["out"], count, self.hidden, self.wide)
-
-    def run_layers(self, tokens, count):
-        """From token numbers on the GPU to the last layer's vectors, in the buffer x."""
-        b = self.buffer
-        self.step("embed", count, self.embedding, tokens, b["x"], self.hidden)
-        for layer, w in enumerate(self.weights):
-            for scale, part in ("input_layernorm", self.attention), ("post_attention_layernorm", self.feed_forward):
-                self.norm(b["x"], w[scale], b["normed"], count)
-                part(layer, count)
-                self.step("add", ceil(count * self.hidden, 256), b["x"], b["out"], count * self.hidden)
 
     def forward(self, tokens):
         """Read tokens and return one score per vocabulary entry for what comes next."""
