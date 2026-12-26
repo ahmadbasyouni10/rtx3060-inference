@@ -29,17 +29,13 @@ __device__ __forceinline__ void multiply_part(const WeightStrip* weights, const 
     for (int sb = warp; sb < K / K_SB; sb += WARPS) {
         const WeightStrip& w = weights[sb];
         uint4 q[4][2];  // [64 weights][rows 0-15 or 16-31]
-        float d[4], dmin[4];
-        uint2 ls[4], lm[4];
+        RowScales s[4];
 #pragma unroll
         for (int g = 0; g < 4; ++g)
 #pragma unroll
             for (int tile = 0; tile < 2; ++tile) q[g][tile] = w.half[g / 2].q[g % 2][tile][lane];
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            d[r] = w.rest.d[rows[r]], dmin[r] = w.rest.dmin[rows[r]];
-            ls[r] = *(const uint2*)w.rest.ls[rows[r]], lm[r] = *(const uint2*)w.rest.lm[rows[r]];
-        }
+        for (int r = 0; r < 4; ++r) s[r] = RowScales(w.rest.row[rows[r]]);
 
         float scaled[4] = {}, minimums[4] = {};
 #pragma unroll
@@ -52,12 +48,12 @@ __device__ __forceinline__ void multiply_part(const WeightStrip* weights, const 
                 const uint4 both = q[b / 2][r / 2];
                 const u32 q0 = (r % 2 ? both.y : both.x) >> (b % 2 * 4) & 0x0F0F0F0Fu;
                 const u32 q1 = (r % 2 ? both.w : both.z) >> (b % 2 * 4) & 0x0F0F0F0Fu;
-                scaled[r] += byte_to_float(b < 4 ? ls[r].x : ls[r].y, b % 4) * (dot4(q0, x0) + dot4(q1, x1));
-                minimums[r] += byte_to_float(b < 4 ? lm[r].x : lm[r].y, b % 4) * x_sum;
+                scaled[r] += byte_to_float(b < 4 ? s[r].ls.x : s[r].ls.y, b % 4) * (dot4(q0, x0) + dot4(q1, x1));
+                minimums[r] += byte_to_float(b < 4 ? s[r].lm.x : s[r].lm.y, b % 4) * x_sum;
             }
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) sum[r] += d[r] * scaled[r] - dmin[r] * minimums[r];
+        for (int r = 0; r < 4; ++r) sum[r] += s[r].d * scaled[r] - s[r].dmin * minimums[r];
     }
 
 #pragma unroll
@@ -118,8 +114,9 @@ extern "C" __global__ void norm_mat_vec(const WeightStrip* weights, const float*
 
 // Both halves of the MLP: y = silu(gate * v) * (up * v), with v = scaled / rms(x). The two matrices follow each other in
 // memory, `rows` rows each. Warps 0-7 of a block compute a strip of `gate`, warps 8-15 the same strip of `up`.
-extern "C" __global__ void norm_mat_vec_gated(const WeightStrip* weights, const float* scaled, const float* squares, float* y, int rows, int K,
-                                              float eps) {
+// With at most 64 registers per thread, two of these large blocks fit on an SM at the same time.
+extern "C" __global__ __maxnreg__(64) void norm_mat_vec_gated(const WeightStrip* weights, const float* scaled, const float* squares, float* y,
+                                                              int rows, int K, float eps) {
     float* partial = (float*)shared_memory;  // [gate or up][warp][row]
     const int warp = threadIdx.x / 32, part = warp / WARPS;
     const int strip = blockIdx.x + part * (rows / ROWS_STRIP);

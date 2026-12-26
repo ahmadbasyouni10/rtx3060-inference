@@ -147,11 +147,8 @@ struct WarpScales {
     __device__ __forceinline__ WarpScales(const Scales& s, int tile, int lane) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int row = 16 * tile + 8 * h + lane / 4;
-            ls[h] = *(const uint2*)s.ls[row];
-            lm[h] = *(const uint2*)s.lm[row];
-            d[h] = s.d[row];
-            dmin[h] = s.dmin[row];
+            const RowScales row(s.row[16 * tile + 8 * h + lane / 4]);
+            ls[h] = row.ls, lm[h] = row.lm, d[h] = row.d, dmin[h] = row.dmin;
         }
     }
 };
@@ -356,4 +353,4 @@ extern "C" __global__ __maxnreg__(MAX_REGISTERS) void mul_mat_super(const Weight
 }
 
 // engine/prefill.py launches the kernels with these numbers.
-static_assert(sizeof(Shared<ActFine>) == 92192 && sizeof(Shared<ActSuper>) == 84992, "update engine/prefill.py");
+static_assert(sizeof(Shared<ActFine>) == 90144 && sizeof(Shared<ActSuper>) == 82944, "update engine/prefill.py");

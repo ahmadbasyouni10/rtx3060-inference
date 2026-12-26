@@ -63,15 +63,30 @@ __device__ __forceinline__ u32 two_halves(float first, float second) { return to
 #define ROWS_STRIP 32   // rows per weight strip, two tensor core tiles
 
 // Weights are stored in the order in which the threads of a warp consume them. four_bit.py's to_strips() writes this.
-struct Scales {
-    unsigned char ls[32][8];  // [row][sub-block]: 6-bit scale
-    unsigned char lm[32][8];  // [row][sub-block]: 6-bit minimum
-    float d[32], dmin[32];    // [row]: weight = d*ls*q - dmin*lm
-};
+// Each row has 8 scales ls, 8 minimums lm, d and dmin: weight = d*ls*q - dmin*lm. They fit into 16 bytes, one load:
+//   x, y, z: 24 bits each with ls[0-3], ls[4-7] and lm[0-3], 6 bits per number. Their top bytes together hold lm[4-7]
+//   w:       d and dmin in FP16
+struct Scales { uint4 row[32]; };
 // 32 rows x 256 weights.
 struct WeightStrip {
     struct Half { uint4 q[2][2][32]; } half[2];  // [group of 64][tile][lane]: 4-bit weights, two per byte
     Scales rest;
 };
 
-static_assert(sizeof(WeightStrip) == 4864, "four_bit.py relies on this");
+static_assert(sizeof(WeightStrip) == 4608, "four_bit.py relies on this");
+
+// Four 6-bit numbers from the low 24 bits, one per byte.
+__device__ __forceinline__ u32 spread(u32 v) {
+    return (v & 0x3Fu) | (v << 2 & 0x3F00u) | (v << 4 & 0x3F0000u) | (v << 6 & 0x3F000000u);
+}
+// The scales of one row, ready to use. ls and lm have one number per byte.
+struct RowScales {
+    uint2 ls, lm;
+    float d, dmin;
+    __device__ __forceinline__ RowScales() {}
+    __device__ __forceinline__ RowScales(const uint4& v) {
+        ls.x = spread(v.x), ls.y = spread(v.y), lm.x = spread(v.z);
+        lm.y = spread(v.x >> 24 | v.y >> 24 << 8 | v.z >> 24 << 16);
+        d = from_half(v.w & 0xFFFF), dmin = from_half(v.w >> 16);
+    }
+};

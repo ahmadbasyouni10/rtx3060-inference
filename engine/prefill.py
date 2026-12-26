@@ -10,8 +10,8 @@ class Version:
         self.shared = shared    # shared memory of the multiply: sizeof(Shared<ActFine>) or sizeof(Shared<ActSuper>)
 
 
-I2F = Version("quantize_fine", "mul_mat_i2f", 2560, 92192)
-SUPER = Version("quantize_super", "mul_mat_super", 2208, 84992)
+I2F = Version("quantize_fine", "mul_mat_i2f", 2560, 90144)
+SUPER = Version("quantize_super", "mul_mat_super", 2208, 82944)
 
 
 def padded(tokens):

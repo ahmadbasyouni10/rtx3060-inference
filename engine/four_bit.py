@@ -84,7 +84,15 @@ def restore(blocks):
 
 
 # The kernels read 32 rows x 256 weights at a time, in the order its threads want them.
-STRIP = np.dtype([("q", "<u4", (8, 32, 4)), ("ls", "u1", (32, 8)), ("lm", "u1", (32, 8)), ("d", "<f4", 32), ("dmin", "<f4", 32)])
+STRIP = np.dtype([("q", "<u4", (8, 32, 4)), ("rows", "<u4", (32, 4))])
+
+
+def pack_scales(scale, minimum):
+    """Sixteen 6-bit numbers in three words, in an order that takes few instructions to undo. See Scales in common.h."""
+    four = lambda x: (x.astype(np.uint32) << np.arange(0, 24, 6, dtype=np.uint32)).sum(-1, dtype=np.uint32)
+    last = four(minimum[..., 4:])
+    first = four(scale[..., :4]), four(scale[..., 4:]), four(minimum[..., :4])
+    return np.stack([word | (last >> 8 * i & 255) << 24 for i, word in enumerate(first)], -1)
 
 
 def to_strips(blocks):
@@ -94,8 +102,10 @@ def to_strips(blocks):
         raise ValueError("the number of rows must be a multiple of 128")
     b = blocks.reshape(-1, 32, columns).transpose(0, 2, 1)
     out = np.zeros(b.shape[:2], STRIP)
-    out["ls"], out["lm"] = unpack_scales(b["scales"])
-    out["d"], out["dmin"] = b["d"], b["dmin"]
+    rows = np.zeros((*b.shape, 4), "<u4")  # scales and d sit next to each other, 16 bytes per row
+    rows[..., :3] = pack_scales(*unpack_scales(b["scales"]))
+    rows[..., 3] = b["d"].view("<u2") | b["dmin"].view("<u2").astype(np.uint32) << 16
+    out["rows"] = rows
     words = np.ascontiguousarray(b["qs"]).view("<u4").reshape(*b.shape, 4, 2, 4)  # [strip][block][row][64 weights][half][word]
     lanes = np.arange(32)
     for group, tile, half, upper in np.ndindex(4, 2, 2, 2):
