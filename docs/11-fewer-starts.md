@@ -2,7 +2,7 @@
 
 **Code:** `engine/one_token.py`, `mat_vec_gated`, `add_norm` and `store_one` in `engine/kernels/`, `Start` in `engine/gpu.py`. **Run:** `python -m bench.starts` (needs the RTX 3060)
 
-Not timed on the card yet. This page says what the timings before it showed, what changed, and how to check it.
+On the 3060, Qwen3 0.6B now writes 357 tokens per second instead of 218, and Qwen3 8B 62 instead of 59.
 
 ## What the timings showed
 
@@ -13,13 +13,18 @@ With Qwen3 0.6B from piece 9 the engine writes 215 tokens per second, so 4.7 ms 
 | Matrix | Time | Share of 314 GB/s |
 | --- | --- | --- |
 | 12288 x 4096 (Qwen3 8B) | 0.095 ms | 95% |
-| 4096 x 4096 | 0.036 ms | 83% |
-| 1024 x 3072 (Qwen3 0.6B) | 0.013 to 0.016 ms | 35 to 43% |
-| 1024 x 1024 | 0.009 to 0.012 ms | 15 to 20% |
+| 4096 x 4096 | 0.036 ms | 85% |
+| 1024 x 3072 (Qwen3 0.6B) | 0.011 ms | 52% |
+| 1024 x 1024 | 0.008 ms | 23% |
 
-The kernel is close to the limit on large matrices and far from it on small ones. The small numbers are rough: they were taken before the benchmark warmed the card up properly (see piece 7). Still, each start has a fixed cost: the CPU prepares the arguments, the driver hands them over, and the GPU has to finish one kernel and fill up with the next. One token of the 0.6B model took 451 starts.
+The kernel is close to the limit on large matrices and far from it on small ones, so something costs the same whatever the size. `bench.starts` times a kernel that does almost nothing, 500 in a row:
 
-That makes fixed cost the main suspect, not proven yet. `bench.starts` measures it directly with a kernel that does almost nothing.
+| | Until the CPU is done | Until the GPU is done |
+| --- | --- | --- |
+| Arguments packed each time | 7.5 µs | 8.0 µs |
+| Prepared once | 5.2 µs | 7.1 µs |
+
+**Starting a kernel costs about 7 to 8 µs here, even if it does nothing.** One token of the 0.6B model took 451 starts, which is 3.6 ms. That is the missing time.
 
 ## What changed
 
@@ -66,9 +71,15 @@ I also compiled the new kernels for the 3060. None of them moves registers to me
 
 On my machine, with the driver call replaced by an empty function, Python needed 4.5 µs per start before and 0.3 µs with prepared arguments. The time inside the driver is not in those numbers.
 
-**Not done yet:** timing on the 3060. These are the commands for it, on this branch and on `piece-9-gguf` for the comparison:
+## On the 3060
 
-```
-python -m bench.starts
-python measure.py --speed --parts --model qwen3-0.6b-q4k.gguf
-```
+Single runs, this piece and piece 9 in turns, with nothing else heavy on the GPU. Tokens per second, from `measure.py --speed`:
+
+| | Piece 9 | Piece 11 | llama.cpp (piece 9's race) |
+| --- | --- | --- | --- |
+| Qwen3 0.6B, write 128 | 218 | 357 | **398** |
+| Qwen3 8B, write 128 | 59.1 | 62.2 | **67.9** |
+
+Reading a prompt did not change, as expected: differences are under 3%.
+
+The numbers add up. For the 0.6B model, 227 starts x 7.1 µs is 1.6 ms, plus 1.1 ms to read the weights makes 2.7 ms. Measured: 2.8 ms. So the starts are still more than half of the time. Piece 12 goes after them.
