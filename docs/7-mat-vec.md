@@ -49,15 +49,17 @@ Two runs, nothing else heavy on the GPU:
 
 | Matrix | Time | Weights read per second |
 | --- | --- | --- |
-| 1024 x 1024 | 0.009 and 0.012 ms | 63 and 48 GB/s |
-| 3072 x 1024 | 0.018 and 0.011 ms | 98 and 159 GB/s |
-| 1024 x 3072 | 0.016 and 0.013 ms | 111 and 136 GB/s |
-| 4096 x 4096 | 0.036 ms | 260 and 264 GB/s |
-| 12288 x 4096 | 0.095 ms | 299 and 298 GB/s |
-| 4096 x 12288 | 0.098 ms | 288 GB/s |
+| 1024 x 1024 | 0.008 ms | 71 and 72 GB/s |
+| 3072 x 1024 | 0.010 ms | 180 and 172 GB/s |
+| 1024 x 3072 | 0.011 ms | 161 and 166 GB/s |
+| 4096 x 4096 | 0.036 ms | 266 GB/s |
+| 12288 x 4096 | 0.095 ms | 299 and 300 GB/s |
+| 4096 x 12288 | 0.099 ms | 286 GB/s |
 
 The last three are the shapes of Qwen3 8B. The largest reaches 95% of the 314 GB/s that the card's memory can deliver.
 
-The first three are the shapes of Qwen3 0.6B. They look far from the limit, but these three numbers are not reliable: they vary a lot between runs, and the benchmark warmed up for less than a millisecond, so the card may still have been at its idle clock speed. It now warms up for half a second, and I have not repeated the runs yet. The fixed cost of starting a kernel also weighs more on such short work. Piece 11 looks at that.
+The first three are the shapes of Qwen3 0.6B, and they are far from the limit. Starting any kernel takes about 0.007 ms on this PC, even one that does nothing, and that is most of their time. Piece 11 measures it and works on it.
+
+My first runs gave lower and less stable numbers for the small sizes. The benchmark had warmed up for less than a millisecond, and an idle card runs at a low clock speed. It now warms up for half a second.
 
 In the whole 0.6B model (`python measure.py --parts`), writing after a 512-token prompt went from 108 to 183 tokens per second. Answers and correlations are the same kind as in piece 6: the same next token as the CPU engine on all three questions.
