@@ -1,4 +1,4 @@
-# Piece 17: a faster step for many answers
+# Piece 18: a faster step for many answers
 
 **Code:** `engine/many.py`, `multiply_few` in `engine/prefill.py`, `mul_mat_narrow` in `engine/kernels/prefill.cu`, `store_streams` in `engine/kernels/attention.cu`. **Run:** `python -m bench.many --shapes --parts` (needs the RTX 3060)
 

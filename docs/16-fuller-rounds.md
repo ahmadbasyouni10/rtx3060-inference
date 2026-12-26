@@ -2,7 +2,7 @@
 
 **Code:** `engine/prompt.py`, `store_prompt`, `attention_prompt`, `gate_prompt` and `add_norm` in `engine/kernels/`. **Run:** `python measure.py --speed` (needs the RTX 3060)
 
-Not timed on the card yet.
+On the 3060, this makes the engine faster than llama.cpp on all six numbers of the race.
 
 ## The problem
 
@@ -43,9 +43,21 @@ OK
 
 These ran on the emulator. `test_gpu_model` reads prompts of 9, 130 and more than 512 tokens and compares every token with the CPU engine, so both the graph's list and the shorter lists are covered.
 
-**Not done yet:** the 3060. These are the commands for it:
+## The race on the 3060
 
-```
-REAL_GPU=1 python -m unittest tests.test_gpu_model
-python measure.py --speed --model qwen3-0.6b-q4k.gguf
-```
+| Tokens per second | This engine | llama.cpp | |
+| --- | --- | --- | --- |
+| Qwen3 8B, read 512 | **2,820** | 2,279 | 24% faster |
+| Qwen3 8B, read 2,048 | **2,628** | 2,204 | 19% faster |
+| Qwen3 8B, write 128 | **71.1** | 69.6 | 2% faster |
+| Qwen3 0.6B, read 512 | **21,594** | 17,922 | 20% faster |
+| Qwen3 0.6B, read 2,048 | **17,997** | 17,116 | 5% faster |
+| Qwen3 0.6B, write 128 | **510** | 407 | 25% faster |
+
+One RTX 3060 12 GB, the same Q4_K weights in both engines, one user, average of two runs each, taken in turns, with 0% other load on the GPU before and after every run. This engine ran in WSL, llama.cpp b12973 on Windows with its Flash Attention on (`llama-bench -ngl 99 -fa 1 -p 512,2048 -n 128`). I have not measured how much the two systems differ.
+
+- **Reading** got faster than with piece 14: from about 18,700 to 21,594 tokens per second for 512 tokens on the 0.6B model, and from about 16,100 to 17,997 for 2,048.
+- **The lead in writing with the 8B is small.** The runs were 71.0 and 71.1 against 69.6 and 69.6, so it repeats, but it is only 2%.
+- **Writing with the 0.6B got slower**, from 545 with piece 14 to 510. The change to 4 warps in piece 15 is the suspect. Piece 17 looks into it.
+
+`python measure.py` with the 0.6B model folder: the same next token as the CPU engine on all three questions, correlations of 0.998, 0.997 and 0.999.
