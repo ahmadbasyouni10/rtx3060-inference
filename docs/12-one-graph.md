@@ -2,7 +2,7 @@
 
 **Code:** `record` and `play` in `engine/gpu.py`, `engine/one_token.py`. **Run:** `python -m bench.starts` (needs the RTX 3060)
 
-Not timed on the card yet.
+On the 3060, Qwen3 0.6B now writes 500 tokens per second. llama.cpp writes 402. Qwen3 8B is still behind: 63.9 against 68.5.
 
 ## The problem
 
@@ -41,10 +41,24 @@ These ran on the emulator, which has no graphs: it runs the recorded kernels in 
 
 For `record` and `play` I ran the real Python bindings against a small stand-in for the driver that prints what it receives. Kernels, sizes, arguments and order arrived correctly.
 
-**Not done yet:** the 3060. These are the commands for it:
+## On the 3060
 
-```
-REAL_GPU=1 python -m unittest tests.test_one_token tests.test_gpu_model
-python -m bench.starts
-python measure.py --speed --model qwen3-0.6b-q4k.gguf
-```
+`python -m bench.starts`, a kernel that does almost nothing:
+
+| | Until the CPU is done | Until the GPU is done |
+| --- | --- | --- |
+| Started one by one, prepared once | 5.1 µs | 7.2 µs |
+| In a graph of 227 | 0.06 µs | 1.0 µs |
+
+`measure.py --speed` against `llama-bench`, in turns, two runs each, same files, nothing else heavy on the GPU. Tokens per second, mine in WSL and llama.cpp on Windows:
+
+| | This engine | llama.cpp |
+| --- | --- | --- |
+| Qwen3 0.6B, write 128 | **501** | 402 |
+| Qwen3 0.6B, read 512 | **19,299** | 17,378 |
+| Qwen3 0.6B, read 2,048 | 16,137 | **16,883** |
+| Qwen3 8B, write 128 | 63.9 | **68.5** |
+| Qwen3 8B, read 512 | **2,745** | 2,248 |
+| Qwen3 8B, read 2,048 | **2,565** | 2,170 |
+
+The 8B model gains less because it starts only a few more kernels but has 13 times the weights to read. Pieces 13 and 14 go after its remaining gap.

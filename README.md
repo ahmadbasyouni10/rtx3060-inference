@@ -51,4 +51,4 @@ Each one is a pull request with its own readme.
 | 9 | [Qwen3 8B, and a fair race with llama.cpp](docs/9-race.md) | done |
 | 10 | [Many answers from one prompt](docs/10-many-answers.md) | timed, llama.cpp comparison next |
 | 11 | [Start fewer kernels per token](docs/11-fewer-starts.md) | done |
-| 12 | [One call per token](docs/12-one-graph.md) | ready to time |
+| 12 | [One call per token](docs/12-one-graph.md) | done |
