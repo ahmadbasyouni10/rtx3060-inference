@@ -51,11 +51,23 @@ That builds a tiny random model with Qwen3's structure, runs every kernel and co
 
 With the real Qwen3 0.6B weights I ran the small kernels on the emulator and did the big multiplies in numpy, because emulating those takes too long. For "What is a GPU?" it wrote `A **GPU (Graphics Processing Unit)**`, and its next-token scores had a correlation of 0.998 with the CPU engine.
 
-**Not done yet:** the real model on the 3060. These are the commands for it:
+## On the 3060
 
 ```
-python generate.py "What is a GPU?" --gpu
-python measure.py --parts
+$ python measure.py --parts
 ```
 
-`measure.py` compares GPU and CPU answers, measures reading and writing speed, and with `--parts` shows the time per kernel.
+Real Qwen3 0.6B weights, nothing else heavy on the GPU:
+
+| Prompt | Reading, tokens/s | Writing, tokens/s |
+| --- | --- | --- |
+| 128 tokens | 6,918 | 108.0 |
+| 512 tokens | 5,273 | 108.3 |
+| 2,048 tokens | 779 | 83.0 |
+
+On three questions the GPU chose the same next token as the CPU engine, and the scores had correlations of 0.998, 0.997 and 0.998.
+
+`--parts` waits after every kernel, so its times are shares and not the real total. It shows both slow spots:
+
+- **Attention.** Reading 512 tokens with 1,536 before them takes 1,317 ms, of which `attention_direct` is 1,277.
+- **Writing.** Of 21.2 ms per token, 12.8 go to the prompt kernel and its rounding step, which work for 128 tokens each time.
