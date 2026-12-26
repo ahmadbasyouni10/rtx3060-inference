@@ -17,11 +17,11 @@ class TinyFile:
     """Qwen3's structure with 2 layers and random weights."""
 
     config = dict(num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=128, hidden_size=256,
-                  intermediate_size=512, vocab_size=300, rms_norm_eps=1e-6, rope_theta=1000000)
+                  intermediate_size=512, vocab_size=384, rms_norm_eps=1e-6, rope_theta=1000000, tie_word_embeddings=False)
 
     def __init__(self):
         rng = np.random.default_rng(0)
-        shapes = {"model.embed_tokens": (300, 256), "model.norm": (256,)}
+        shapes = {"model.embed_tokens": (384, 256), "lm_head": (384, 256), "model.norm": (256,)}
         for i in range(2):
             shapes |= {f"model.layers.{i}.{n}": s for n, s in {
                 "input_layernorm": (256,), "post_attention_layernorm": (256,), "self_attn.q_norm": (128,), "self_attn.k_norm": (128,),
@@ -37,6 +37,9 @@ class TinyFile:
 
     def table(self, name):
         return (self.raw(name).astype(np.uint32) << 16).view(np.float32)
+
+    def blocks(self, name):
+        return quantize(self.table(name))
 
 
 class RoundedTable:
@@ -58,7 +61,10 @@ class RoundedTable:
 class RoundedFile(TinyFile):
     def table(self, name):
         table = super().table(name)
-        return RoundedTable(table) if ".layers." in name and table.ndim == 2 else table
+        if table.ndim == 1:
+            return table
+        # The first and last matrix only ever see one token at a time, which is not rounded.
+        return RoundedTable(table) if ".layers." in name else restore(quantize(table))
 
 
 class Recorder(Reference):
@@ -94,10 +100,10 @@ class GpuModelTest(unittest.TestCase):
         self.assertLess(np.median(errors), 0.05)
 
     def tokens(self, count):
-        return np.random.default_rng(count).integers(0, 300, count).tolist()
+        return np.random.default_rng(count).integers(0, 384, count).tolist()
 
     def test_prompt_then_single_tokens(self):
-        self.compare(self.tokens(9), [5], [77], [299])
+        self.compare(self.tokens(9), [5], [77], [383])
 
     def test_prompt_longer_than_one_multiply(self):
         """130 tokens need two column blocks, the second nearly empty."""

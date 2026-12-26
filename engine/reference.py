@@ -36,6 +36,8 @@ class Reference:
         self.head_size, self.eps = c["head_dim"], c["rms_norm_eps"]
         self.speeds = c["rope_theta"] ** (-np.arange(0, self.head_size, 2) / self.head_size)
         self.embedding = file.table("model.embed_tokens.weight")
+        # Small models score the next token with the embedding matrix itself, larger ones have a separate matrix.
+        self.output = self.embedding if c["tie_word_embeddings"] else file.table("lm_head.weight")
         self.final_norm = file.table("model.norm.weight")
         prefix = "model.layers.{}."
         names = [n.removeprefix(prefix.format(0)).removesuffix(".weight") for n in file.index if n.startswith(prefix.format(0))]
@@ -89,4 +91,4 @@ class Reference:
             x = x + self.attention(rms_norm(x, w["input_layernorm"], self.eps), layer)
             x = x + self.feed_forward(rms_norm(x, w["post_attention_layernorm"], self.eps), layer)
         self.position += len(tokens)
-        return self.embedding @ rms_norm(x[-1], self.final_norm, self.eps)
+        return self.output @ rms_norm(x[-1], self.final_norm, self.eps)
