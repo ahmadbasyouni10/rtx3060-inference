@@ -44,7 +44,24 @@ On the second question the two engines picked different tokens: `Here` on the GP
 
 ## The race
 
-**Results are not in yet.** The rules: the same file, the same card, the same operating system for both if possible, no other program using the GPU, and each engine run twice. llama.cpp runs with its own Flash Attention switched on.
+Both engines ran the same converted files on the same 3060, with nothing else heavy on the GPU, llama.cpp (b12973) with its own Flash Attention switched on. Tokens per second, average of two runs:
+
+| | This engine | llama.cpp | Difference |
+| --- | --- | --- | --- |
+| Qwen3 8B, read 512 | **2,715** | 2,221 | 22% faster |
+| Qwen3 8B, read 2,048 | **2,547** | 2,147 | 19% faster |
+| Qwen3 8B, write 128 | 58.5 | **67.9** | 14% slower |
+| Qwen3 0.6B, read 512 | **18,560** | 17,515 | 6% faster |
+| Qwen3 0.6B, read 2,048 | 15,811 | **16,675** | 5% slower |
+| Qwen3 0.6B, write 128 | 215 | **398** | 46% slower |
+
+**One difference is left:** my engine ran in WSL and llama.cpp on Windows itself. I have not measured what that changes.
+
+Reading the 8B model is ahead. Writing is behind on both models. The 8B weights that a written token needs are about 4.3 GB, which takes 13.6 ms at 314 GB/s. llama.cpp takes 14.7 ms per token and this engine 17.1. Piece 11 works on that gap.
+
+Flash Attention (piece 8) is what makes long prompts possible: reading 2,048 tokens with the 0.6B model went from 778 to 15,864 tokens per second.
+
+The commands:
 
 ```
 llama-bench -m qwen3-0.6b-q4k.gguf -ngl 99 -fa 1 -p 512,2048 -n 128
