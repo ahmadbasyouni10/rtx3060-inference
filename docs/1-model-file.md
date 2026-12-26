@@ -2,30 +2,31 @@
 
 **Code:** `engine/model_file.py`. **Run:** `python -m engine.model_file`
 
-A model is a set of tables full of numbers. The numbers are called **weights**, and training chose them. Qwen3 0.6B has 596 million.
+Qwen3 0.6B is 596 million learned numbers (**weights**) stored as named matrices. This piece parses the file and hands out any matrix as float32.
 
-## Rows and columns
+## The matrices
 
-A token travels through the model as a list of 1,024 numbers. A weight table turns one list into another. Take `mlp.up_proj`, which is 3072 x 1024:
+A token is a vector of 1,024 numbers (the **hidden size**) as it moves through 28 identical layers. Each layer has two parts: **attention**, where tokens read from earlier tokens, and the **MLP**, which processes each token on its own.
 
-- **1024 columns:** one for each number coming in.
-- **3072 rows:** one for each number going out.
+| Matrix | Shape | Job |
+| --- | --- | --- |
+| `embed_tokens` | 151936 x 1024 | One row per vocabulary entry: token id to vector. Reused at the end to score every possible next token |
+| `self_attn.q_proj` | 2048 x 1024 | Queries: 16 heads x 128 |
+| `self_attn.k_proj`, `v_proj` | 1024 x 1024 | Keys and values: 8 heads x 128, each shared by two query heads |
+| `self_attn.o_proj` | 1024 x 2048 | Merges the 16 heads back to 1,024 |
+| `mlp.gate_proj`, `up_proj` | 3072 x 1024 | Widen to 3,072 |
+| `mlp.down_proj` | 1024 x 3072 | Back to 1,024 |
 
-To get output number 5, go along row 5, multiply each weight by the input number in the same column, and add everything up. Do that for all 3,072 rows and you have the output. That is matrix times vector.
-
-A tiny one, 2 rows x 3 columns:
-
-```
-weights        input     output
-[1 0 2]         [3]      1*3 + 0*4 + 2*5 = 13
-[0 1 1]    x    [4]  =   0*3 + 1*4 + 1*5 =  9
-                [5]
-```
+Shapes are outputs x inputs. `y = W x` takes the dot product of each row with the input, so 3072 x 1024 maps 1,024 numbers to 3,072. The small `norm` vectors rescale values between steps.
 
 ## The file
 
-1. The first 8 bytes say how long the index is.
-2. The index is text. It lists every table's name, shape and position.
-3. The rest is the numbers, 2 bytes each.
+A `.safetensors` file has three parts:
 
-The 2-byte format is called BF16. It is a normal 4-byte float with the last 2 bytes cut off. `table()` puts two zero bytes back.
+1. 8 bytes: the length of the index, a little-endian integer.
+2. The index, as JSON: name, dtype, shape and byte range of every matrix.
+3. The raw data.
+
+The data is **BF16**: the top 16 bits of a float32, so the same range with less precision. Shifting left by 16 converts it back exactly.
+
+The file is memory mapped, so opening it is instant and the disk is read only when a matrix is used.
