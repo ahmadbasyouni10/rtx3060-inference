@@ -1,8 +1,8 @@
 # Piece 18: a faster step for many answers
 
-**Code:** `engine/many.py`, `multiply_few` in `engine/prefill.py`, `mul_mat_narrow` in `engine/kernels/prefill.cu`, `store_streams` in `engine/kernels/attention.cu`. **Run:** `python -m bench.many --shapes --parts` (needs the RTX 3060)
+**Code:** `engine/many.py`, `multiply_few` in `engine/prefill.py`, `mul_mat_narrow` in `engine/kernels/prefill.cu`, `store_streams` and `attention_merge` in `engine/kernels/attention.cu`. **Run:** `python -m bench.many --shapes --split --parts` (needs the RTX 3060)
 
-Not timed on the card yet.
+The block shapes are timed. The tokens per second are not final: the first runs shared the card with other programs.
 
 ## The problem
 
@@ -10,33 +10,52 @@ Not timed on the card yet.
 
 - **32 streams pay for 128.** `mul_mat_super` was built for prompts. One block computes 128 rows x 128 tokens, so 32 streams are padded to 128, and three quarters of the result is thrown away.
 - **Most of the card is idle in small matrices.** The matrix that writes back into the model's vector gives 8 blocks of that size. The card has 28 SMs, so 20 of them wait.
+- **Attention over the prompt has the same problem.** With 32 streams it gives 8 blocks, one per key/value head, and each of them reads all 4,096 positions one after another.
 - **594 kernels per step, started one by one.** With 128 streams the CPU needed 4.8 of 17.5 ms just to queue them.
 
 ## What changed
 
-**Smaller blocks for the multiply.** `mul_mat_narrow` is the same code with 32 columns per block, and 128, 64 or 32 rows:
+**Smaller blocks for the multiply.** `mul_mat_narrow` is the same code with 32 columns per block, and 128 or 64 rows:
 
 | Rows x columns | Threads | Shared memory | Blocks that fit in one SM |
 | --- | ---: | ---: | ---: |
 | 128 x 128 (`mul_mat_super`) | 512 | 82,944 | 1 |
 | 128 x 32 | 256 | 42,240 | 2 |
 | 64 x 32 | 128 | 27,904 | 3 |
-| 32 x 32 | 64 | 20,736 | 4 |
 
-The price: four narrow blocks fetch the same weights four times where one wide block fetches them once. They run next to each other, so many of those reads should come from the L2 cache. The timing has to show how many.
+The price: four narrow blocks fetch the same weights four times where one wide block fetches them once. They run next to each other, so many of those reads can come from the L2 cache.
 
-**The shape is chosen by a small calculation.** The card works in rounds of 28 SMs. `Shape.cost` counts the rounds and multiplies by the work one SM does in a round, and the engine takes the shape with the lowest cost. It assumes that every shape computes equally fast per SM, which only the card can confirm. `--shapes` times all of them, and `many.shape` forces one.
+**The shape is chosen by a small calculation.** The card works in rounds of 28 SMs. `Shape.cost` counts the rounds and multiplies by the work one SM does in a round, and the engine takes the shape with the lowest cost. It assumes that every shape computes equally fast per SM. `--shapes` times them all, and `many.shape` forces one.
+
+Microseconds per multiply on the 3060, Qwen3 0.6B, the first of two runs. Bold is what the engine picks:
+
+| Matrix | Streams | 128 x 128 | 128 x 32 | 64 x 32 | 32 x 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q, K, V | 32 | 48 | 15 | **13** | 16 |
+| | 128 | 48 | **33** | 34 | 40 |
+| O | 32 | 43 | 15 | **11** | 13 |
+| | 128 | 43 | 23 | **21** | 26 |
+| Gate, up | 32 | 49 | **20** | 20 | 20 |
+| | 128 | 50 | 43 | **44** | 55 |
+| Down | 32 | 61 | 23 | **15** | 16 |
+| | 128 | 59 | 34 | **31** | 36 |
+| Output | 32 | 938 | 327 | **333** | 333 |
+| | 128 | 887 | **882** | 965 | 1,251 |
+
+By the calculation 32 x 32 should often have won. It never clearly did, so I removed it. For the other three the choice is within 10% of the best in both runs, also with 64 and 256 streams. The one exception is gate and up with 64 streams in the first run: 28 against 24.
+
+**The prompt is cut into parts.** Attention walks over the prompt and keeps three numbers per query: the largest score m, the sum l and the weighted values o. Two halves of a prompt can do that independently, in different blocks at the same time. `attention_merge` then puts the parts together: the common maximum is `m = max(m_p)`, each part counts with the weight `exp(m_p - m)`, and the answer is `sum(o_p * weight) / sum(l_p * weight)`. That is the exact softmax over the whole prompt, not an approximation. With 32 streams, 7 parts give 56 blocks, and two of them fit in each SM. `best_parts` picks 1, 2, 3, 4 or 7 with the same kind of calculation. Parts cost an extra kernel, so `--split` has to confirm the choice.
 
 **One graph per step.** As in pieces 12 and 16, all kernels of a step are recorded once, and one call starts them. The arguments of a recorded kernel can't change, so what does change sits in GPU memory in a struct called `Now`: the prompt's length, the number of tokens written so far, the seed and the temperature. The last kernels of the graph raise the count and choose the next tokens, so the CPU does nothing between steps.
 
-**Fewer kernels.** Q, K and V are one multiply, and so are gate and up, as in piece 16. `store_streams` stores all three at once. A layer is 14 kernels instead of 21, and a step 398 instead of 594.
+**Fewer kernels.** Q, K and V are one multiply, and so are gate and up, as in piece 16. `store_streams` stores all three at once. A layer is 15 kernels instead of 21, and a step 426 instead of 594. The CPU was busy for 4.8 ms per step before, and is now for 0.01 ms.
 
 By that calculation the multiplies of one step have this much work left, as a share of piece 10's:
 
 | Streams | Multiply work left |
 | ---: | ---: |
-| 32 | 22% |
-| 128 | 55% |
+| 32 | 27% |
+| 128 | 59% |
 | 256 | 80% |
 
 ## How the code works
@@ -53,13 +72,15 @@ $ python -m unittest tests.test_many tests.test_gpu_model tests.test_one_token t
 OK
 ```
 
-These ran on the emulator, which checks results and not speed. `test_small_blocks` checks that every shape gives the same result as `mul_mat_super` to the last bit. `test_block_shapes` runs the whole model in every shape.
+These ran on the emulator, which checks results and not speed. `test_small_blocks` checks that every shape gives the same result as `mul_mat_super` to the last bit. The attention tests compare 1, 3 and 7 parts with numpy, and `test_prompt_in_parts` runs the whole model. `test_block_shapes` runs the whole model in every shape.
 
 I also compiled the kernels for the 3060 without a card. `mul_mat_narrow` uses 128 registers, which the table above counts on.
 
-**Not done yet:** the 3060. These are the commands for it:
+On the 3060, `tests.test_many` and `tests.test_prefill` passed before the prompt was cut into parts.
+
+**Not done yet:** the 3060 with parts, and clean speed runs. These are the commands for it:
 
 ```
 REAL_GPU=1 python -m unittest tests.test_many tests.test_prefill
-python -m bench.many --speed --shapes --parts --blocks --model qwen3-0.6b-q4k.gguf
+python -m bench.many --speed --shapes --split --parts --model qwen3-0.6b-q4k.gguf
 ```

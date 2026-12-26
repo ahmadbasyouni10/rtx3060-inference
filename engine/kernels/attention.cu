@@ -263,13 +263,17 @@ __device__ __forceinline__ void attend(RunningSoftmax& r, const QueryStrip& q, c
 
 // out is [token][head][128] in float32. For one text, `start` is the position of the first query. For streams it is the
 // length of the shared prompt, and the running softmax continues from what attention_own left in `out` and `state`.
+//
+// `parts` cuts that prompt into pieces that different blocks read at the same time. Each piece has a softmax of its own, and
+// attention_merge puts them together. Pieces: [part][token][head], in part_state and part_out.
 template <int WARPS_, bool one_text>
 __device__ __forceinline__ void many_queries(const QueryStrip* queries, const CacheStrip* cache, float* out, const float2* state,
-                                             int count, int kv_heads, int share, int strips, int start) {
+                                             int count, int kv_heads, int share, int strips, int start, int parts = 1,
+                                             float2* part_state = nullptr, float* part_out = nullptr) {
     ManyShared<WARPS_>& shared = *(ManyShared<WARPS_>*)shared_memory;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int groups = (count + STRIP - 1) / STRIP, per_head = groups * share, blocks = (per_head + WARPS_ - 1) / WARPS_;
-    const int kv_head = blockIdx.x / blocks, first_strip = blockIdx.x % blocks * WARPS_, mine = first_strip + warp;
+    const int kv_head = blockIdx.x / blocks / parts, part = blockIdx.x / blocks % parts, first_strip = blockIdx.x % blocks * WARPS_, mine = first_strip + warp;
     const bool busy = mine < per_head;
     const int token = mine / share * STRIP, head = kv_head * share + mine % share;
     queries += (size_t)kv_head * per_head + first_strip;
@@ -280,15 +284,16 @@ __device__ __forceinline__ void many_queries(const QueryStrip* queries, const Ca
     copy_commit();
 
     const int last_token = min(count, (min(first_strip + WARPS_, per_head) - 1) / share * STRIP + STRIP) - 1;
-    const int steps = (one_text ? start + last_token : start - 1) / STRIP + 1;
-    fetch(shared, cache, 0, steps);
-    fetch(shared, cache, 1, steps);
+    const int all = (one_text ? start + last_token : start - 1) / STRIP + 1;
+    const int begin = all * part / parts, steps = all * (part + 1) / parts;
+    fetch(shared, cache, begin, steps);
+    fetch(shared, cache, begin + 1, steps);
 
     // Where the thread's part of the result lives: o[j][i] is number 8 * j + lane % 4 * 2 + i % 2 of row lane / 4 + i / 2 * 8.
     const auto place = [&](int j, int i) { return ((size_t)(token + lane / 4 + i / 2 * 8) * kv_heads * share + head) * HEAD + 8 * j + lane % 4 * 2 + i % 2; };
 
     RunningSoftmax r = {{NOTHING, NOTHING}};
-    if (!one_text && busy)
+    if (!one_text && busy && part == 0)
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int row = token + lane / 4 + i / 2 * 8;
@@ -298,7 +303,7 @@ __device__ __forceinline__ void many_queries(const QueryStrip* queries, const Ca
 #pragma unroll
             for (int j = 0; j < HEAD / 8; ++j) r.o[j][i] = out[place(j, i)];
         }
-    for (int step = 0; step < steps; ++step) {
+    for (int step = begin; step < steps; ++step) {
         copy_wait<1>();
         __syncthreads();  // this step has landed for everybody, and nobody still reads the slot of the previous one
         fetch(shared, cache, step + 2, steps);
@@ -307,13 +312,17 @@ __device__ __forceinline__ void many_queries(const QueryStrip* queries, const Ca
     }
 
     if (!busy) return;
+    const size_t before = (size_t)part * count * kv_heads * share;  // rows of the parts before this one
 #pragma unroll
-    for (int j = 0; j < HEAD / 8; ++j)
+    for (int i = 0; i < 4; ++i) {
+        const int row = token + lane / 4 + i / 2 * 8;
+        if (row >= count) continue;
+        if (parts > 1 && lane % 4 == 0 && i % 2 == 0) part_state[before + (size_t)row * kv_heads * share + head] = make_float2(r.m[i / 2], r.l[i / 2]);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int row = token + lane / 4 + i / 2 * 8;
-            if (row < count) out[place(j, i)] = r.o[j][i] / r.l[i / 2];
-        }
+        for (int j = 0; j < HEAD / 8; ++j)
+            if (parts > 1) part_out[before * HEAD + place(j, i)] = r.o[j][i];
+            else out[place(j, i)] = r.o[j][i] / r.l[i / 2];
+    }
 }
 
 extern "C" __global__ __maxnreg__(128) void attention_many(const QueryStrip* queries, const CacheStrip* cache, float* out,
@@ -330,11 +339,26 @@ extern "C" __global__ __maxnreg__(128) void attention_prompt(const QueryStrip* q
 // Every step multiplies the same 16 positions by all queries of the block, so the prompt is read once per block and not
 // once per stream. `count` is the number of streams. Blocks of the same cache head are launched next to each other.
 extern "C" __global__ __maxnreg__(128) void attention_shared(const QueryStrip* queries, const CacheStrip* prompt, float* out, const float2* state,
-                                                            int count, int kv_heads, int share, int strips, const Now* now) {
-    const int prompt_length = now->prompt;
-    if (blockDim.x == 128) many_queries<4, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
-    if (blockDim.x == 256) many_queries<8, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
-    if (blockDim.x == 512) many_queries<16, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
+                                                            int count, int kv_heads, int share, int strips, const Now* now, int parts,
+                                                            float2* part_state, float* part_out) {
+    if (blockDim.x == 128) many_queries<4, false>(queries, prompt, out, state, count, kv_heads, share, strips, now->prompt, parts, part_state, part_out);
+    if (blockDim.x == 256) many_queries<8, false>(queries, prompt, out, state, count, kv_heads, share, strips, now->prompt, parts, part_state, part_out);
+    if (blockDim.x == 512) many_queries<16, false>(queries, prompt, out, state, count, kv_heads, share, strips, now->prompt, parts, part_state, part_out);
+}
+
+// The softmax over the whole prompt from the softmaxes over its parts. One warp per token and head, `rows` in total.
+extern "C" __global__ void attention_merge(const float2* state, const float* part, float* out, int rows, int parts) {
+    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, first = threadIdx.x % 32;
+    if (row >= rows) return;
+    float m = NOTHING, l = 0, o[HEAD / 32] = {};
+    for (int p = 0; p < parts; ++p) m = fmaxf(m, state[(size_t)p * rows + row].x);
+    for (int p = 0; p < parts; ++p) {
+        const size_t at = (size_t)p * rows + row;
+        const float weight = expf(state[at].x - m);
+        l += state[at].y * weight;
+        for (int i = 0; i < HEAD / 32; ++i) o[i] += part[at * HEAD + first + i * 32] * weight;
+    }
+    for (int i = 0; i < HEAD / 32; ++i) out[(size_t)row * HEAD + first + i * 32] = o[i] / l;
 }
 
 // ------------------------------------------------------------------------------------------------ one query

@@ -18,12 +18,14 @@ from engine.prompt import ReadPrompt
 # What the kernels read from GPU memory, because it changes and the arguments of a recorded kernel can't. `Now` in common.h.
 NOW = np.dtype([("prompt", "i4"), ("length", "i4"), ("seed", "i4"), ("temperature", "f4")])
 
+PARTS = 1, 2, 3, 4, 7
+
 
 class Step(ReadPrompt):
     """The kernels that let every stream read its token and choose the next one."""
 
-    def __init__(self, many, streams, together):
-        self.m, self.gpu, self.count, self.together, self.starts = many, many.gpu, streams, together, []
+    def __init__(self, many, streams, together, parts):
+        self.m, self.gpu, self.count, self.together, self.parts, self.starts = many, many.gpu, streams, together, parts, []
         self.layers(many.next)
         self.times(many.output, many.buffer["normed"], many.all_scores, many.vocabulary, many.hidden)
         self.launch("steps.cu", "next_token", 1, 32, 0, many.now)
@@ -41,9 +43,8 @@ class Step(ReadPrompt):
         self.launch("attention.cu", "attention_own", count * kv, 128, 10368, m.queries, prompt, own, mixed, m.state, count, kv, flash.share,
                     flash.strips, m.own_strips, m.now, int(not self.together))
         if self.together:
-            blocks = kv * ceil(ceil(count, STRIP) * flash.share, m.warps)
-            self.launch("attention.cu", "attention_shared", blocks, 32 * m.warps, 24576 + 4096 * m.warps, m.queries, prompt, mixed, m.state,
-                        count, kv, flash.share, flash.strips, m.now)
+            for kernel in m.read_prompt(layer, count, self.parts):
+                self.launch(*kernel)
 
 
 class Many(GpuModel):
@@ -59,6 +60,8 @@ class Many(GpuModel):
         self.next, self.now, self.history = gpu.empty(streams * 4), gpu.empty(NOW.itemsize), gpu.empty(streams * (room + 1) * 4)
         self.warps = 4  # per block of attention_shared: 4, 8 or 16. Larger blocks read the prompt fewer times but fill the card worse
         self.shape = None  # of the blocks of the multiplies, from prefill.SHAPES. None takes the best by calculation
+        self.parts = None  # how many blocks share the reading of one head's prompt, from PARTS. None takes the best by calculation
+        self.part_state, self.part_out = gpu.empty(max(PARTS) * streams * self.heads * 8), gpu.empty(max(PARTS) * streams * self.heads * self.head * 4)
         self.recordings = {}
 
     def start(self, prompt, streams=None, together=True):
@@ -71,11 +74,31 @@ class Many(GpuModel):
         self.clear()
         self.forward(prompt)
         self.streams = streams
-        key = streams, together, self.warps, self.shape
+        parts = self.parts or self.best_parts(streams, len(prompt))
+        key = streams, together, self.warps, self.shape, parts
         if key not in self.recordings:
-            self.recordings[key] = self.gpu.record(Step(self, streams, together).starts)
+            self.recordings[key] = self.gpu.record(Step(self, streams, together, parts).starts)
         self.recording = self.recordings[key]
         self.rewind()
+
+    def blocks_per_part(self, streams):
+        return self.kv_heads * ceil(ceil(streams, STRIP) * self.flash.share, self.warps)
+
+    def best_parts(self, streams, length):
+        """More parts fill the card better, but a part should not be too short: its first read has to be waited for."""
+        room = 28 * min(16 // self.warps, 101376 // (24576 + 4096 * self.warps))  # blocks that run at once
+        allowed = [p for p in PARTS if p == 1 or length >= p * 128]
+        return min(allowed, key=lambda p: ceil(self.blocks_per_part(streams) * p, room) / p)
+
+    def read_prompt(self, layer, streams, parts):
+        """The kernels of attention over the shared prompt."""
+        flash, kv, mixed, rows = self.flash, self.kv_heads, self.buffer["mixed"], streams * self.heads
+        kernels = [("attention.cu", "attention_shared", self.blocks_per_part(streams) * parts, 32 * self.warps, 24576 + 4096 * self.warps,
+                    self.queries, self.cache[layer], mixed, self.state, streams, kv, flash.share, flash.strips, self.now, parts,
+                    self.part_state, self.part_out)]
+        if parts > 1:
+            kernels.append(("attention.cu", "attention_merge", ceil(rows, 8), 256, 0, self.part_state, self.part_out, mixed, rows, parts))
+        return kernels
 
     def rewind(self, temperature=0.0, seed=0):
         """Back to the end of the prompt, to write other answers to it."""

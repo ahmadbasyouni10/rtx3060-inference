@@ -2,7 +2,7 @@
 
 python -m bench.many                       answers, then speed. Needs about 6 GB of free memory on the card
 python -m bench.many --parts --blocks      also where the time of one step goes, and other block sizes
-python -m bench.many --shapes             the time of each multiply for each shape of block
+python -m bench.many --shapes --split      the time of each multiply for each shape of block, and of attention over the prompt in parts
 python -m bench.many --speed --model file.gguf    only speed, for llama.cpp's model files
 """
 
@@ -15,7 +15,7 @@ import numpy as np
 
 from engine.four_bit import FourBitFile, restore
 from engine.gpu import check
-from engine.many import Many
+from engine.many import PARTS, Many
 from engine.prefill import SHAPES, multiply_few
 from engine.reference import Reference
 from engine.tokenizer import Tokenizer, chat_prompt
@@ -120,6 +120,21 @@ def shapes(many):
             print(f"  {name:10} {streams:7} {line}", flush=True)
 
 
+def split(many, tokens):
+    """Attention of all streams over the prompt, cut into parts that are read at the same time."""
+    print("\nMicroseconds per layer for attention over the prompt, by number of parts. * is the engine's choice")
+    print("  prompt  streams " + "".join(f"{p:>8} " for p in PARTS))
+    for size in 512, 2048, 4096:
+        for streams in 32, 64, 128, 256:
+            many.start(tokens[:size], streams)
+            choice, line = many.best_parts(streams, size), ""
+            for p in PARTS:
+                kernels = [many.gpu.prepare(*k) for k in many.read_prompt(0, streams, p)]
+                time_ = many.gpu.time(lambda: [many.gpu.start(k) for k in kernels])
+                line += f"{time_ * 1e3:8.0f}{'*' if p == choice else ' '}"
+            print(f"  {size:6} {streams:8} {line}", flush=True)
+
+
 def parts(many, tokens):
     """One step as it runs, then its kernels one by one with a wait after each. The waits add time, so read those as shares."""
     gpu, wait = many.gpu, lambda: check(many.gpu.cu.cuCtxSynchronize)
@@ -151,6 +166,7 @@ def main():
     parser.add_argument("--parts", action="store_true")
     parser.add_argument("--blocks", action="store_true")
     parser.add_argument("--shapes", action="store_true")
+    parser.add_argument("--split", action="store_true")
     parser.add_argument("--speed", action="store_true", help="skip the comparison with the CPU")
     parser.add_argument("--model", default=DEFAULT, help="a model folder or a .gguf file")
     args = parser.parse_args()
@@ -160,6 +176,8 @@ def main():
     tokens = np.random.default_rng(0).integers(0, 150000, 4096).tolist()  # speed does not depend on the words
     if args.shapes:
         shapes(many)
+    if args.split:
+        split(many, tokens)
     if args.parts:
         parts(many, tokens)
     if args.blocks:

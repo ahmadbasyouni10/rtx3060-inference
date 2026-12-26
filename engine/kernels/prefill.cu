@@ -361,10 +361,9 @@ extern "C" __global__ __maxnreg__(MAX_REGISTERS) void mul_mat_super(const Weight
 extern "C" __global__ __maxnreg__(MAX_REGISTERS) void mul_mat_narrow(const WeightStrip* w, const ActSuper* x, float* dst, int M, int N, int K) {
     if (blockDim.x == 256) mul_mat<Shape<4, 1, 4>>(w, x, dst, M, N, K);
     if (blockDim.x == 128) mul_mat<Shape<2, 1, 4>>(w, x, dst, M, N, K);
-    if (blockDim.x == 64) mul_mat<Shape<1, 1, 4>>(w, x, dst, M, N, K);
 }
 
 // engine/prefill.py launches the kernels with these numbers.
 static_assert(sizeof(Shared<ActFine, Wide>) == 90144 && sizeof(Shared<ActSuper, Wide>) == 82944, "update engine/prefill.py");
-static_assert(sizeof(Shared<ActSuper, Shape<4, 1, 4>>) == 42240 && sizeof(Shared<ActSuper, Shape<2, 1, 4>>) == 27904 &&
-              sizeof(Shared<ActSuper, Shape<1, 1, 4>>) == 20736, "update engine/prefill.py");
+static_assert(sizeof(Shared<ActSuper, Shape<4, 1, 4>>) == 42240 && sizeof(Shared<ActSuper, Shape<2, 1, 4>>) == 27904,
+              "update engine/prefill.py");

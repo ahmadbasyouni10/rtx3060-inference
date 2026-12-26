@@ -23,7 +23,8 @@ class Shape:
         return -(-blocks // (28 * self.together)) * self.together * self.rows * self.columns
 
 
-SHAPES = [Shape(128, 128, 82944), Shape(128, 32, 42240), Shape(64, 32, 27904), Shape(32, 32, 20736)]
+# 32 x 32 was timed too and is never faster, its warps are too few for the tensor cores.
+SHAPES = [Shape(128, 128, 82944), Shape(128, 32, 42240), Shape(64, 32, 27904)]
 
 
 I2F = Version("quantize_fine", "mul_mat_i2f", 2560, 90144)
