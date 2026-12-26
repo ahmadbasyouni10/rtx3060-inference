@@ -6,7 +6,7 @@ Not timed on the card yet.
 
 ## The problem
 
-[Piece 10](10-many-answers.md) writes many answers to one prompt at once. One step gives every answer (a "stream") one more token. With 128 or 256 streams it beats llama.cpp's fastest setting, but **with 32 streams it reaches only 0.56 to 0.70 of llama.cpp's speed**. A step costs 10.3 ms with 32 streams and a 512-token prompt, and 14.6 ms with 128 streams: a quarter of the work takes 70% of the time.
+[Piece 10](10-many-answers.md) writes many answers to one prompt at once. One step gives every answer (a "stream") one more token. With 128 or 256 streams it beats llama.cpp's fastest setting, but **with 32 streams it reaches only 0.55 to 0.71 of llama.cpp's speed**. A step costs 10.3 ms with 32 streams and a 512-token prompt, and 14.6 ms with 128 streams: a quarter of the work takes 70% of the time.
 
 - **32 streams pay for 128.** `mul_mat_super` was built for prompts. One block computes 128 rows x 128 tokens, so 32 streams are padded to 128, and three quarters of the result is thrown away.
 - **Most of the card is idle in small matrices.** The matrix that writes back into the model's vector gives 8 blocks of that size. The card has 28 SMs, so 20 of them wait.
