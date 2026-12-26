@@ -141,6 +141,29 @@ __device__ __forceinline__ void store_one(const float* x, const float* q_scale, 
     }
 }
 
+// All three for a prompt. x is [token][all queries, then keys, then values][128], one warp per row of 128. `start` points to
+// the position of the first token.
+extern "C" __global__ void store_prompt(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
+                                        CacheStrip* cache, const int* start, int count, int kv_heads, int share, int strips, float eps) {
+    const int heads = kv_heads * share;
+    const Item item(x, heads + 2 * kv_heads);
+    if (item.token >= count) return;
+    const int position = *start + item.token, kind = item.head < heads ? 0 : 1 + (item.head - heads) / kv_heads;
+    const int head = kind ? (item.head - heads) % kv_heads : item.head;
+    CacheStrip& to = cache[(size_t)head * strips + position / STRIP];  // for keys and values
+    if (kind == 2) {
+        for (int d = threadIdx.x % 32; d < HEAD; d += 32) *value_place(to, position, d) = to_half(item.x[d]);
+        return;
+    }
+    const int groups = (count + STRIP - 1) / STRIP;
+    QueryStrip& query = queries[(head / share * groups + item.token / STRIP) * share + head % share];
+    const Rotated r(Item{0, head, item.x}, kind ? k_scale : q_scale, turns + position * (HEAD / 2), eps);
+    for (int j = 0; j < 4; ++j) {
+        const int d = r.i + j % 2 + j / 2 * 64;
+        *(kind ? key_place(to, position, d) : query_place(query, item.token, d)) = to_half(j < 2 ? r.a[j] : r.b[j - 2]);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ many queries
 
 // 16 warps x 32 threads x 128 registers is all the register memory of one SM, for both kernels.
@@ -279,6 +302,12 @@ __device__ __forceinline__ void many_queries(const QueryStrip* queries, const Ca
 extern "C" __global__ __maxnreg__(128) void attention_many(const QueryStrip* queries, const CacheStrip* cache, float* out,
                                                           int count, int kv_heads, int share, int strips, int start) {
     many_queries<WARPS, true>(queries, cache, out, nullptr, count, kv_heads, share, strips, start);
+}
+
+// The same, with the position of the first token from memory.
+extern "C" __global__ __maxnreg__(128) void attention_prompt(const QueryStrip* queries, const CacheStrip* cache, const int* start, float* out,
+                                                            int count, int kv_heads, int share, int strips) {
+    many_queries<WARPS, true>(queries, cache, out, nullptr, count, kv_heads, share, strips, *start);
 }
 
 // Every step multiplies the same 16 positions by all queries of the block, so the prompt is read once per block and not

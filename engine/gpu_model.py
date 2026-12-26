@@ -1,7 +1,7 @@
 """Piece 6: the model on the GPU. Same steps as reference.py, same answers up to rounding.
 
-All matrices are 4-bit. This file reads prompts, several tokens at a time.
-Writing, one token at a time, is in one_token.py.
+All matrices are 4-bit. Reading a prompt is in prompt.py, writing one token at a time in one_token.py.
+The separate steps in this file, one kernel each, are for many answers at once (many.py).
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +14,7 @@ from engine.gpu import Gpu
 from engine.mat_vec import mat_vec
 from engine.one_token import OneToken
 from engine.prefill import SUPER, multiply, round_activations
+from engine.prompt import ReadPrompt
 
 CHUNK = 512  # prompt tokens read at a time
 
@@ -58,11 +59,16 @@ class GpuModel:
         self.cache = [gpu.empty(self.flash.cache_bytes) for _ in range(self.layers)]
         self.queries = gpu.empty(self.flash.query_bytes(CHUNK))
         heads, kv = self.heads * self.head, self.kv_heads * self.head
-        widths = dict(x=self.hidden, normed=self.hidden, out=self.hidden, q=heads, k=kv, v=kv, mixed=heads, gate=self.wide, up=self.wide)
-        self.buffer = {name: gpu.empty(CHUNK * width * 4) for name, width in widths.items()}
+        widths = dict(x=self.hidden, normed=self.hidden, out=self.hidden, q=heads, k=kv, v=kv, mixed=heads, gate=self.wide, up=self.wide, gated=self.wide)
+        # q, k and v follow each other, and so do gate and up. Kernels that make them all at once put a token's numbers together.
+        address, self.buffer = gpu.empty(CHUNK * sum(widths.values()) * 4), {}
+        for name, width in widths.items():
+            self.buffer[name] = address
+            address += CHUNK * width * 4
         self.rounded = gpu.empty(CHUNK // 8 * max(self.hidden, self.wide, heads) // 256 * SUPER.rounded)
-        self.tokens, self.scores = gpu.empty(CHUNK * 4), gpu.empty(self.vocabulary * 4)
+        self.tokens, self.scores = gpu.empty((CHUNK + 1) * 4), gpu.empty(self.vocabulary * 4)
         self.one_token = OneToken(self)
+        self.full_chunk = gpu.record(ReadPrompt(self, CHUNK).starts)
         self.clear()
 
     def place(self, tables):
@@ -130,18 +136,19 @@ class GpuModel:
         """Read tokens and return one score per vocabulary entry for what comes next."""
         if self.position + len(tokens) > self.context:
             raise ValueError(f"the text is longer than {self.context} tokens")
-        b = self.buffer
         for first in range(0, len(tokens), CHUNK):
-            chunk = np.array(tokens[first : first + CHUNK], np.int32)
+            chunk = tokens[first : first + CHUNK]
             count = len(chunk)
+            self.gpu.write(self.tokens, np.array([*chunk, self.position], np.int32))
             if count == 1:
-                self.gpu.write(self.tokens, np.array([chunk[0], self.position], np.int32))
                 self.one_token.run()
+            elif count == CHUNK:
+                self.gpu.play(self.full_chunk)
             else:
-                self.gpu.write(self.tokens, chunk)
-                self.run_layers(self.tokens, count)
+                for start in ReadPrompt(self, count).starts:
+                    self.gpu.start(start)
             self.position += count
         if count > 1:
-            self.norm(b["x"] + (count - 1) * self.hidden * 4, self.final_norm, b["normed"], 1)
-            mat_vec(self.gpu, self.output, b["normed"], self.scores, self.vocabulary, self.hidden)
+            last = self.buffer["normed"] + (count - 1) * self.hidden * 4
+            mat_vec(self.gpu, self.output, last, self.scores, self.vocabulary, self.hidden)
         return self.gpu.download(self.scores, self.vocabulary)

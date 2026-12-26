@@ -50,10 +50,31 @@ extern "C" __global__ void rms_norm(const float* x, const float* scale, float* o
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] = x[i] * inv * scale[i];
 }
 
+// `add` and the next `rms_norm` in one go: x += y, then out = norm(x) * scale. One block per token.
+extern "C" __global__ void add_norm(float* x, const float* y, const float* scale, float* out, int hidden, float eps) {
+    const size_t row = (size_t)blockIdx.x * hidden;
+    x += row, y += row, out += row;
+    float squares = 0;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float v = x[i] + y[i];
+        x[i] = v, squares += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(squares, (float*)shared_memory) / hidden + eps);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] = x[i] * inv * scale[i];
+}
+
 // The MLP's activation: gate = silu(gate) * up.
 extern "C" __global__ void apply_gate(float* gate, const float* up, int size) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < size) gate[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
+}
+
+// The same for a prompt whose tokens have their `gate` and `up` next to each other: gate_up is [token][gate, up][wide].
+extern "C" __global__ void gate_prompt(const float* gate_up, float* out, int count, int wide) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, token = i / wide;
+    if (token >= count) return;
+    const float* gate = gate_up + (size_t)i + (size_t)token * wide;
+    out[i] = gate[0] / (1.0f + expf(-gate[0])) * gate[wide];
 }
 
 extern "C" __global__ void add(float* x, const float* y, int size) {
