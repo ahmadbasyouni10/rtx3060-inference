@@ -1,0 +1,66 @@
+"""Checks the kernels that do several steps at once against the separate ones. Emulator, or the card with REAL_GPU=1."""
+
+import unittest
+
+import numpy as np
+
+from engine.attention import Attention
+from engine.four_bit import restore, to_strips
+from tests.emulated_gpu import test_gpu
+from tests.test_prefill import random_blocks
+
+EPS = 1e-6
+
+
+class OneTokenTest(unittest.TestCase):
+    def test_add_norm(self):
+        gpu, rng = test_gpu(), np.random.default_rng(0)
+        x, y, scale = rng.standard_normal((3, 1024)).astype(np.float32)
+        on_gpu, out = gpu.upload(x), gpu.empty(4096)
+        gpu.launch("steps.cu", "add_norm", 1, 256, 32, on_gpu, gpu.upload(y), gpu.upload(scale), out, 1024, EPS)
+        total = x + y
+        np.testing.assert_allclose(gpu.download(on_gpu, 1024), total, rtol=1e-6)
+        np.testing.assert_allclose(gpu.download(out, 1024), total / np.sqrt(np.square(total).mean() + EPS) * scale, rtol=1e-5)
+
+    def test_mat_vec_gated(self):
+        """Both matrices in one kernel, for fewer, as many, and more super-blocks per row than 8 warps."""
+        for rows, columns in (128, 256), (256, 2048), (128, 3072):
+            with self.subTest(rows=rows, columns=columns):
+                gpu, rng = test_gpu(), np.random.default_rng(columns)
+                gate, up = random_blocks(rows, columns, rng), random_blocks(rows, columns, rng)
+                x, out = rng.standard_normal(columns).astype(np.float32), gpu.empty(rows * 4)
+                both = gpu.upload(np.concatenate([to_strips(gate).reshape(-1), to_strips(up).reshape(-1)]))
+                gpu.launch("mat_vec.cu", "mat_vec_gated", rows // 32, 512, 2048, both, gpu.upload(x), out, rows, columns)
+                g, u = restore(gate).astype(np.float64) @ x, restore(up).astype(np.float64) @ x
+                want = g / (1 + np.exp(-g)) * u
+                error = np.square(gpu.download(out, rows) - want).sum() / np.square(want).sum()
+                self.assertLess(error, 1e-10)
+
+    def test_store_one(self):
+        """Same bytes in the cache as the three separate kernels, at the start, middle and end of a strip."""
+        for heads, kv_heads in (16, 8), (32, 8), (4, 4):
+            for position in 0, 7, 15, 16:
+                with self.subTest(heads=heads, kv_heads=kv_heads, position=position):
+                    gpu, rng = test_gpu(), np.random.default_rng(position)
+                    flash = Attention(gpu, heads, kv_heads, 256)
+                    x = gpu.upload(rng.standard_normal((heads + 2 * kv_heads, 128)).astype(np.float32))
+                    q_scale, k_scale = (gpu.upload(s) for s in rng.uniform(1, 3, (2, 128)).astype(np.float32))
+                    turns = gpu.upload(rng.standard_normal((64, 2)).astype(np.float32))
+                    results = []
+                    for together in True, False:
+                        queries = gpu.upload(np.zeros(flash.query_bytes(1), np.uint8))
+                        cache = gpu.upload(np.zeros(flash.cache_bytes, np.uint8))
+                        if together:
+                            gpu.launch("attention.cu", "store_one", -(-(heads + 2 * kv_heads) // 8), 256, 0, x, q_scale, k_scale, turns,
+                                       queries, cache, heads, kv_heads, flash.strips, position, EPS)
+                        else:
+                            k = x + heads * 512
+                            flash.store(x, k, k + kv_heads * 512, q_scale, k_scale, turns, queries, cache, 1, position, EPS)
+                        results.append((gpu.download(queries, flash.query_bytes(1), np.uint8), gpu.download(cache, flash.cache_bytes, np.uint8)))
+                    for one, three in zip(*results):
+                        self.assertTrue(three.any())
+                        np.testing.assert_array_equal(one, three)
+
+
+if __name__ == "__main__":
+    unittest.main()

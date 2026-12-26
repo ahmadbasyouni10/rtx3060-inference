@@ -1,6 +1,7 @@
 """Piece 6: the model on the GPU. Same steps as reference.py, same answers up to rounding.
 
-All matrices are 4-bit. Reading a prompt multiplies by them with the kernel of piece 5, writing with piece 7's.
+All matrices are 4-bit. This file reads prompts, several tokens at a time.
+Writing, one token at a time, is in one_token.py.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,7 @@ from engine.attention import Attention
 from engine.four_bit import to_strips
 from engine.gpu import Gpu
 from engine.mat_vec import mat_vec
+from engine.one_token import OneToken
 from engine.prefill import SUPER, multiply, round_activations
 
 CHUNK = 512  # prompt tokens read at a time
@@ -39,12 +41,13 @@ class GpuModel:
         self.embedding = gpu.upload(prepare(file, "model.embed_tokens.weight"))
         self.output = self.embedding if c["tie_word_embeddings"] else gpu.upload(prepare(file, "lm_head.weight"))
         self.final_norm = gpu.upload(file.table("model.norm.weight"))
-        self.weights = [{} for _ in range(self.layers)]
-        names = [n for n in file.index if ".layers." in n]
+        self.weights = []
         with ThreadPoolExecutor() as pool:
-            for name, table in zip(names, pool.map(lambda n: prepare(file, n), names)):
-                layer, short = name.removeprefix("model.layers.").removesuffix(".weight").split(".", 1)
-                self.weights[int(layer)][short] = gpu.upload(table)
+            for layer in range(self.layers):
+                prefix = f"model.layers.{layer}."
+                names = [n for n in file.index if n.startswith(prefix)]
+                tables = dict(zip((n.removeprefix(prefix).removesuffix(".weight") for n in names), pool.map(lambda n: prepare(file, n), names)))
+                self.weights.append(self.place(tables))
 
         # The angle of every position, worked out once in high precision.
         speeds = c["rope_theta"] ** (-np.arange(0, self.head, 2) / self.head)
@@ -59,7 +62,19 @@ class GpuModel:
         self.buffer = {name: gpu.empty(CHUNK * width * 4) for name, width in widths.items()}
         self.rounded = gpu.empty(CHUNK // 8 * max(self.hidden, self.wide, heads) // 256 * SUPER.rounded)
         self.tokens, self.scores = gpu.empty(CHUNK * 4), gpu.empty(self.vocabulary * 4)
+        self.one_token = OneToken(self)
         self.clear()
+
+    def place(self, tables):
+        """Upload a layer. Matrices with the same input follow each other, so that one kernel can multiply by all of them."""
+        order = [f"self_attn.{n}_proj" for n in "qkv"] + ["mlp.gate_proj", "mlp.up_proj"]
+        order += [n for n in tables if n not in order]
+        address, places = self.gpu.empty(sum(t.nbytes for t in tables.values())), {}
+        for name in order:
+            self.gpu.write(address, tables[name])
+            places[name] = address
+            address += tables[name].nbytes
+        return places
 
     def clear(self):
         """Forget the conversation."""
@@ -70,16 +85,11 @@ class GpuModel:
 
     def set_input(self, x, count, width):
         """Choose the input of the next multiplies. The matrices that share an input share its rounding."""
-        self.input = x
-        if count > 1:
-            round_activations(self.gpu, x, self.rounded, count, width)
+        round_activations(self.gpu, x, self.rounded, count, width)
 
     def multiply(self, weights, out, count, rows, columns):
         """out = weights x the input chosen last."""
-        if count > 1:
-            multiply(self.gpu, weights, self.rounded, out, count, rows, columns)
-        else:
-            mat_vec(self.gpu, weights, self.input, out, rows, columns)
+        multiply(self.gpu, weights, self.rounded, out, count, rows, columns)
 
     def norm(self, x, scale, out, count):
         self.step("rms_norm", count, x, scale, out, self.hidden, self.eps, shared=32)
@@ -125,8 +135,12 @@ class GpuModel:
             chunk = np.array(tokens[first : first + CHUNK], np.int32)
             count = len(chunk)
             self.gpu.write(self.tokens, chunk)
-            self.run_layers(self.tokens, count)
+            if count == 1:
+                self.one_token.run(self.position)
+            else:
+                self.run_layers(self.tokens, count)
             self.position += count
-        self.norm(b["x"] + (count - 1) * self.hidden * 4, self.final_norm, b["normed"], 1)
-        mat_vec(self.gpu, self.output, b["normed"], self.scores, self.vocabulary, self.hidden)
+        if count > 1:
+            self.norm(b["x"] + (count - 1) * self.hidden * 4, self.final_norm, b["normed"], 1)
+            mat_vec(self.gpu, self.output, b["normed"], self.scores, self.vocabulary, self.hidden)
         return self.gpu.download(self.scores, self.vocabulary)

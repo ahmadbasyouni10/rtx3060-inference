@@ -23,6 +23,18 @@ def pack(args):
     return values, (ctypes.c_void_p * len(values))(*(ctypes.addressof(v) for v in values))
 
 
+class Start:
+    """A kernel with its arguments, ready to be started any number of times. s[i] = value changes argument i."""
+
+    def __init__(self, kernel, name, blocks, threads, shared, args):
+        self.kernel, self.name, self.blocks, self.threads, self.shared = kernel, name, blocks, threads, shared
+        self.values, self.pointers = pack(args)
+        self.address = ctypes.addressof(self.pointers)
+
+    def __setitem__(self, i, value):
+        self.values[i].value = value
+
+
 def check(call, *args):
     status, *values = call(*args)
     if status.value:
@@ -71,10 +83,15 @@ class Gpu:
             self.kernels[name] = kernel
         return self.kernels[name]
 
-    def launch(self, file, name, blocks, threads, shared, *args):
+    def prepare(self, file, name, blocks, threads, shared, *args):
+        return Start(self.kernel(file, name), name, blocks, threads, shared, args)
+
+    def start(self, s):
         """Queue a kernel. It returns at once, kernels run in order, and download() waits for them."""
-        values, pointers = pack(args)
-        check(self.cu.cuLaunchKernel, self.kernel(file, name), blocks, 1, 1, threads, 1, 1, shared, 0, ctypes.addressof(pointers), 0)
+        check(self.cu.cuLaunchKernel, s.kernel, s.blocks, 1, 1, s.threads, 1, 1, s.shared, 0, s.address, 0)
+
+    def launch(self, *what):
+        self.start(self.prepare(*what))
 
     def empty(self, size):
         memory = check(self.cu.cuMemAlloc, size)

@@ -190,7 +190,7 @@ extern "C" int emulate(const char* name, int blocks, int threads, int shared, vo
     const std::string n = name;
 #define KERNEL(k) if (n == #k) { run(blocks, threads, prepare(k, args)); return overflow ? 2 : 0; }
     KERNEL(quantize_fine) KERNEL(quantize_super) KERNEL(mul_mat_i2f) KERNEL(mul_mat_super)
-    KERNEL(mat_vec) KERNEL(embed) KERNEL(rms_norm)
+    KERNEL(mat_vec) KERNEL(mat_vec_gated) KERNEL(add_norm) KERNEL(store_one) KERNEL(embed) KERNEL(rms_norm)
     KERNEL(apply_gate) KERNEL(add)
     KERNEL(store_queries) KERNEL(store_keys) KERNEL(store_values)
     KERNEL(attention_many) KERNEL(attention_one) KERNEL(attention_own) KERNEL(attention_shared)
