@@ -2,7 +2,7 @@
 
 **Code:** `engine/many.py`, the last kernels in `engine/kernels/attention.cu` and `steps.cu`. **Run:** `python -m bench.many --parts --blocks` (needs the RTX 3060)
 
-Not timed on the card yet. Every speed marked "expected" is arithmetic. A **stream** is one answer being written.
+A **stream** is one answer being written. The first timing is [below](#first-results). The comparison with llama.cpp has not run yet.
 
 ## Where a 10x can come from
 
@@ -34,7 +34,7 @@ Piece 8 keeps a running softmax: the maximum `m`, the sum `l` and the weighted v
 - **The same code as piece 8.** `one_query` and `many_queries` are templates now, and the old kernels are two of their versions. The only change inside a step is the mask: tokens of one text may each see one position more than the one before, but streams all see the whole prompt.
 - **`choose` samples on the GPU.** Adding Gumbel noise, `-log(-log(u))` with `u` random between 0 and 1, to the scores and taking the largest is an exact draw from the softmax. Tokens never visit the CPU, so it can queue kernels ahead.
 
-Expected with a 2,048-token prompt and 128 streams: roughly 8 to 15 ms per step against about 105 ms, so 7 to 13x. The unknown is the cost of starting about 600 kernels per step under WSL.
+Before the first run I expected, for a 2,048-token prompt and 128 streams, roughly 8 to 15 ms per step against about 105 ms, so 7 to 13x. It turned out to be 3.7x.
 
 ## What it is 10x of, and what it is not
 
@@ -56,7 +56,37 @@ These ran on the emulator. They compare attention with numpy within 0.2% for 1, 
 
 I also compiled the kernels for the 3060. `attention_own` has to move some registers to memory at the limit of 128, about as many as `attention_one` before this piece.
 
-**Not done yet:** timing on the 3060, against llama.cpp with the same file from piece 9 and the prompt shared there too:
+## First results
+
+RTX 3060, WSL 2, Qwen3 0.6B, 128 tokens per stream, total tokens per second:
+
+| Prompt | Streams | Read together | Read by each stream | Ratio |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 32 | 3,098 | 2,939 | 1.1 |
+| 512 | 128 | 8,728 | 6,541 | 1.3 |
+| 512 | 256 | 10,374 | 7,324 | 1.4 |
+| 2,048 | 32 | 2,520 | 1,915 | 1.3 |
+| 2,048 | 128 | 6,941 | 1,884 | 3.7 |
+| 2,048 | 256 | 8,029 | 1,717 | 4.7 |
+| 4,096 | 32 | 2,018 | 1,251 | 1.6 |
+| 4,096 | 128 | 5,426 | 871 | 6.2 |
+| 4,096 | 256 | 6,133 | 808 | 7.6 |
+
+**No 10x here.** My estimate for 128 streams and 2,048 tokens was wrong on both sides:
+
+- **The baseline is faster:** 68 ms per step, not 105. From 2,048 to 4,096 tokens of prompt it grows by 79 ms for 30 GB of extra reading, or 380 GB/s. VRAM gives 314, so some of the reads must come from the L2 cache: neighbouring streams want the same prompt at about the same time.
+- **The new way is slower:** 18.4 ms per step, not 8 to 15. Reading the prompt accounts for about 5 ms of it. The other 13 ms do not depend on the prompt, and `--parts` will show where they go.
+
+**Are the answers right?** Reading the prompt together or separately is the same formula, but the scores differ by up to 1.8 and near-ties can fall either way. The cause is the 8-bit rounding of activations, which turns tiny differences into small ones. I checked that with the real weights in numpy, by storing the cache in FP16 or in FP32:
+
+| Activations | Largest difference between scores |
+| --- | ---: |
+| rounded to 8 bits, as on the card | 1.90 |
+| not rounded | 0.02 |
+
+Against the CPU engine, 123 of 127 tokens were the same. The engine with a single stream gets 124.
+
+**Not done yet:** the parts of a step, and llama.cpp with the same file from piece 9 and the prompt shared there too:
 
 ```
 python -m bench.many --speed --parts --blocks --model qwen3-0.6b-q4k.gguf

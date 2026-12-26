@@ -48,5 +48,5 @@ Each one is a pull request with its own readme.
 | 6 | [The whole model on the GPU](docs/6-gpu-model.md) | done |
 | 7 | [The token-writing kernel: matrix x vector](docs/7-mat-vec.md) | done |
 | 8 | [Flash Attention for the 3060](docs/8-flash-attention.md) | done |
-| 9 | [Qwen3 8B, and a fair race with llama.cpp](docs/9-race.md) | ready to run |
-| 10 | [Many answers from one prompt](docs/10-many-answers.md) | ready to time |
+| 9 | [Qwen3 8B, and a fair race with llama.cpp](docs/9-race.md) | done |
+| 10 | [Many answers from one prompt](docs/10-many-answers.md) | timed, llama.cpp comparison next |
