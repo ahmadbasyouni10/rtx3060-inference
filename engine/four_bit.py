@@ -18,7 +18,7 @@ import numpy as np
 
 from engine.model_file import ModelFile
 
-BLOCK = np.dtype([("scales", "u1", 12), ("qs", "u1", 128), ("d", "<f2"), ("dmin", "<f2")])
+BLOCK = np.dtype([("d", "<f2"), ("dmin", "<f2"), ("scales", "u1", 12), ("qs", "u1", 128)])
 
 
 def whole(x, largest):
