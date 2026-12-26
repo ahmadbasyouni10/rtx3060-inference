@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from engine.gpu import Address, Gpu, Start
+from engine.gpu import Address, Gpu, Recording, Start
 
 
 @lru_cache(None)
@@ -43,6 +43,13 @@ class EmulatedGpu:
         status = library().emulate(s.name.encode(), s.blocks, s.threads, s.shared, s.pointers)
         if status:
             raise RuntimeError(f"{s.name}: " + ("unknown kernel" if status == 1 else f"uses more than its {s.shared} bytes of shared memory"))
+
+    def record(self, starts):
+        return Recording(None, starts)
+
+    def play(self, recording):
+        for s in recording.starts:
+            self.start(s)
 
     def launch(self, *what):
         self.start(self.prepare(*what))

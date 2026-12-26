@@ -36,6 +36,13 @@ class Start:
         self.values[i].value = value
 
 
+class Recording:
+    """A list of prepared kernels that the driver knows as one graph."""
+
+    def __init__(self, graph, starts):
+        self.graph, self.starts = graph, starts
+
+
 def check(call, *args):
     status, *values = call(*args)
     if status.value:
@@ -69,7 +76,7 @@ class Gpu:
         self.context = check(driver.cuCtxCreate, 0, device)
         most = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
         self.shared_limit = check(driver.cuDeviceGetAttribute, most, device)  # 101,376 bytes on the 3060
-        self.modules, self.kernels, self.memory = {}, {}, []
+        self.modules, self.kernels, self.memory, self.graphs = {}, {}, [], []
 
     def kernel(self, file, name):
         if file not in self.modules:
@@ -91,6 +98,24 @@ class Gpu:
         """Queue a kernel. It returns at once, kernels run in order, and download() waits for them."""
         check(self.cu.cuLaunchKernel, s.kernel, s.blocks, 1, 1, s.threads, 1, 1, s.shared, 0, s.address, 0)
 
+    def record(self, starts):
+        """Give the driver a whole list of kernels, each to run after the one before. Their arguments can't change afterwards."""
+        cu, last = self.cu, []
+        graph = check(cu.cuGraphCreate, 0)
+        for s in starts:
+            node = cu.CUDA_KERNEL_NODE_PARAMS()
+            node.func, node.kernelParams, node.sharedMemBytes = s.kernel, s.address, s.shared
+            node.gridDimX, node.gridDimY, node.gridDimZ = s.blocks, 1, 1
+            node.blockDimX, node.blockDimY, node.blockDimZ = s.threads, 1, 1
+            last = [check(cu.cuGraphAddKernelNode, graph, last, len(last), node)]
+        self.graphs.append(check(cu.cuGraphInstantiate, graph, 0))
+        check(cu.cuGraphDestroy, graph)
+        return Recording(self.graphs[-1], starts)
+
+    def play(self, recording):
+        """Queue all kernels of a recording with one call."""
+        check(self.cu.cuGraphLaunch, recording.graph, 0)
+
     def launch(self, *what):
         self.start(self.prepare(*what))
 
@@ -103,6 +128,8 @@ class Gpu:
     def reset(self):
         """Give back all memory. Every address handed out before is invalid afterwards."""
         check(self.cu.cuCtxSynchronize)
+        while self.graphs:
+            check(self.cu.cuGraphExecDestroy, self.graphs.pop())
         while self.memory:
             check(self.cu.cuMemFree, self.memory.pop())
 
