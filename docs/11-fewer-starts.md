@@ -17,7 +17,7 @@ With Qwen3 0.6B from piece 9 the engine writes 215 tokens per second, so 4.7 ms 
 | 1024 x 3072 (Qwen3 0.6B) | 0.013 to 0.016 ms | 35 to 43% |
 | 1024 x 1024 | 0.009 to 0.012 ms | 15 to 20% |
 
-The kernel is close to the limit on large matrices and far from it on small ones. Each start has a fixed cost: the CPU prepares the arguments, the driver hands them over, and the GPU has to finish one kernel and fill up with the next. One token of the 0.6B model took 451 starts.
+The kernel is close to the limit on large matrices and far from it on small ones. The small numbers are rough: they were taken before the benchmark warmed the card up properly (see piece 7). Still, each start has a fixed cost: the CPU prepares the arguments, the driver hands them over, and the GPU has to finish one kernel and fill up with the next. One token of the 0.6B model took 451 starts.
 
 That makes fixed cost the main suspect, not proven yet. `bench.starts` measures it directly with a kernel that does almost nothing.
 

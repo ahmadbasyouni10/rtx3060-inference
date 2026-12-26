@@ -14,6 +14,8 @@ def main():
     what = "steps.cu", "add", 1, 256, 0, x, x, 1
     ready = gpu.prepare(*what)
 
+    gpu.time(lambda: gpu.start(ready))  # warms the card up
+
     def measure(start):
         best = []
         for _ in range(30):
