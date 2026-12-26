@@ -2,7 +2,7 @@
 
 **Code:** `WARPS` in `engine/kernels/mat_vec.cu` and `engine/mat_vec.py`, `bench/tune_mat_vec.py`. **Run:** `python -m bench.tune_mat_vec` (needs the RTX 3060)
 
-Not timed in the whole engine yet.
+On the 3060 this did not settle anything: the timings against piece 14 were too noisy. Piece 17 looks at the question again, matrix by matrix.
 
 ## The question
 
@@ -41,9 +41,16 @@ OK
 
 These ran on the emulator.
 
-**Not done yet:** the 3060. These are the commands for it:
+## On the 3060
 
-```
-python -m bench.tune_mat_vec
-python measure.py --speed --parts --model qwen3-8b-q4k.gguf
-```
+Chrome was using the GPU during these runs, so they are rough. Qwen3 8B, written tokens per second over three rounds: 68.0, 64.6, 65.8 with this piece and 68.9, 63.9, 68.1 with piece 14. No clear difference.
+
+`python -m bench.tune_mat_vec`, GB/s, part of the table:
+
+| | 4096 x 4096 | 6144 x 4096 | 12288 x 4096 | 4096 x 12288 | 151936 x 4096 |
+| --- | --- | --- | --- | --- | --- |
+| 4 warps | 288 | 275 | 297 | 287 | 307 |
+| 8 warps | 278 | 286 | 319 | 298 | 334 |
+| Only reading, 8 warps | 321 | 326 | 333 | 332 | 338 |
+
+So my reason for 4 warps holds at most for matrices with few blocks. With many blocks, 8 warps look better. Pure reading shows that up to about 10% may be left in some of the multiplies.
