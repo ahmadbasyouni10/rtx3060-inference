@@ -2,6 +2,7 @@
 
 import ctypes
 import statistics
+import time
 from pathlib import Path
 
 import numpy as np
@@ -97,8 +98,10 @@ class Gpu:
 
     def time(self, work, repeats=15, inner=4):
         """Median milliseconds of one call, on the GPU's own clock."""
-        for _ in range(20):
-            work()  # lets the clock speed rise
+        begin = time.perf_counter()
+        while time.perf_counter() - begin < 0.5:  # an idle card runs at a low clock speed and needs time to raise it
+            work()
+            check(self.cu.cuCtxSynchronize)
         start, stop = check(self.cu.cuEventCreate, 0), check(self.cu.cuEventCreate, 0)
         times = []
         for _ in range(repeats):
