@@ -11,7 +11,8 @@ A language model engine, built from scratch for one graphics card: the RTX 3060 
 | Qwen3 0.6B, read 2,048 | **17,997** | 17,116 | 5% faster |
 | Qwen3 0.6B, write 128 | **510** | 407 | 25% faster |
 
-One RTX 3060 12 GB, the same Q4_K weights in both engines, one user, average of two runs each, taken in turns with nothing else on the GPU. This engine ran in WSL, llama.cpp b12973 on Windows with its Flash Attention on (`llama-bench -ngl 99 -fa 1 -p 512,2048 -n 128`). I have not measured how much the two systems differ.
+One RTX 3060 12 GB, the same Q4_K weights in both engines, one user, average of two runs each, taken in turns, with 0% other load on the GPU before and after every run. This engine ran in WSL, llama.cpp b12973 on Windows with its Flash Attention on (`llama-bench -ngl 99 -fa 1 -p 512,2048 -n 128`). I have not measured how much the two systems differ.
+
 More in [piece 16](docs/16-fuller-rounds.md). Reading is taking in a prompt, writing is producing new tokens one by one.
 
 ```bash
