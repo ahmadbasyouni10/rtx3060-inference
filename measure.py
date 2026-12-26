@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from engine.four_bit import FourBitFile
+from engine.four_bit import FourBitFile, restore
 from engine.gpu import check
 from engine.gpu_model import GpuModel
 from engine.reference import Reference
@@ -24,7 +24,11 @@ QUESTIONS = "What is a GPU?", "Write a Python function that reverses a string.",
 
 def compare(gpu, tokenizer, path):
     """The GPU also rounds activations to 8 bits, so the scores are close and not equal. A near-tie can come out differently."""
-    cpu = Reference(open_model(path) if path.endswith(".gguf") else FourBitFile(path))
+    if path.endswith(".gguf"):
+        cpu = Reference(open_model(path))
+    else:  # FourBitFile leaves the embedding as it is, but the GPU has that in 4 bits too
+        cpu, embedding = Reference(FourBitFile(path)), "model.embed_tokens.weight"
+        cpu.embedding = cpu.output = restore(open_model(path).blocks(embedding))
     for question in QUESTIONS:
         tokens = tokenizer.encode(chat_prompt(question))
         gpu.clear(), cpu.clear()

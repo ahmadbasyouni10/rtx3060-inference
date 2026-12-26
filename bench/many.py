@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from engine.four_bit import FourBitFile
+from engine.four_bit import FourBitFile, restore
 from engine.gpu import check
 from engine.many import Many
 from engine.reference import Reference
@@ -31,27 +31,43 @@ def answers(many, tokenizer, path):
         end = next((i for i, t in enumerate(tokens) if t in END), len(tokens))
         print("  -", " ".join(tokenizer.decode(tokens[:end]).split())[:300])
 
-    # Always the best token: every stream has to write the same text, whichever way the prompt is read.
+    # Every stream now reads the same text, the one that stream 0 writes when it always takes the best token. The scores are
+    # compared at each step and not the texts: after one near-tie that falls the other way, two texts have nothing in common.
     many.rewind()
-    together = many.write(WRITE, temperature=0)
-    many.rewind()
-    many.together = False
-    apart = many.write(WRITE, temperature=0)
-    print(f"\n  all 128 streams equal at temperature 0: {(together == together[0]).all()}")
-    print(f"  same tokens when every stream reads the prompt itself: {(together == apart).mean():.1%}")
-
-    # Feed that answer to the CPU engine and to all streams, and compare the scores of stream 0 at every step.
-    cpu, text = Reference(open_model(path) if path.endswith(".gguf") else FourBitFile(path)), together[0][:48].tolist()
+    text = many.write(WRITE, temperature=0)[0].tolist()
+    together, apart = (scores_along(many, prompt, text, way) for way in (True, False))
+    compare(tokenizer, "prompt read together against read by each stream", together, apart)
+    file = open_model(path) if path.endswith(".gguf") else FourBitFile(path)
+    cpu = Reference(file)
+    if cpu.output is cpu.embedding:  # FourBitFile leaves this matrix in 16 bits, the GPU has it in 4
+        cpu.embedding = cpu.output = restore(file.blocks("model.embed_tokens.weight"))
     cpu.forward(prompt)
-    many.start(prompt, 128)
-    same, correlations = 0, []
+    compare(tokenizer, "GPU against the CPU engine", together, [cpu.forward([token]) for token in text[:48]])
+
+
+def scores_along(many, prompt, text, together):
+    """All streams read `text`. Returns stream 0's scores after each token, and stops if another stream has different ones."""
+    many.start(prompt, 128, together)
+    rows = []
     for token in text:
         many.gpu.write(many.next, np.full(128, token, np.int32))
         many.advance(many.next)
-        a, b = many.gpu.download(many.all_scores, many.vocabulary), cpu.forward([token])
-        same += int(a.argmax() == b.argmax())
-        correlations.append(np.corrcoef(a, b)[0, 1])
-    print(f"  against the CPU engine over {len(text)} tokens: same top token {same} times, lowest correlation {min(correlations):.4f}")
+        rows.append(many.gpu.download(many.all_scores, many.vocabulary))
+    everything = many.gpu.download(many.all_scores, (128, many.vocabulary))
+    if not (everything == everything[0]).all():
+        raise SystemExit("wrong result: streams that read the same text have different scores")
+    return rows
+
+
+def compare(tokenizer, title, ours, theirs):
+    """8-bit rounding turns tiny differences into small ones, so near-ties can fall either way. A large gap would be a bug."""
+    pairs = list(zip(ours, theirs))
+    correlations = [np.corrcoef(a, b)[0, 1] for a, b in pairs]
+    print(f"\n  {title}, {len(pairs)} tokens: correlation {min(correlations):.4f} or more, median {np.median(correlations):.4f}")
+    for step, (a, b) in enumerate(pairs):
+        x, y = int(a.argmax()), int(b.argmax())
+        if x != y:
+            print(f"    token {step}: {tokenizer.decode([x])!r} leads by {a[x] - a[y]:.2f}, or {tokenizer.decode([y])!r} by {b[y] - b[x]:.2f}")
 
 
 def rate(many, prompt, streams, together, repeats=3):
