@@ -54,10 +54,32 @@ These ran on the emulator. `test_attention` compares both kernels with plain att
 
 Two bugs came up on the way. The emulator could overwrite a value that another thread had not read yet, so I fixed the emulator. And `attention_one` first compiled to 168 registers per thread. With 512 threads that is more than an SM has, so it is now capped at 128.
 
-**Not done yet:** timing on the 3060. This is the command for it. It compares with the attention of piece 6, for the shapes of Qwen3 0.6B and 8B:
+## On the 3060
 
 ```
-python -m bench.attention
+$ python -m bench.attention
 ```
 
-llama.cpp has its own Flash Attention, so beating the simple version is only the first step. The comparison that counts is the whole model against llama.cpp.
+Time for one layer, with nothing else heavy on the GPU. "Direct" is the simple version from piece 6:
+
+| | Direct | Flash |
+| --- | --- | --- |
+| Qwen3 0.6B, reading 512 tokens of 2,048 | 45.6 ms | 0.60 ms |
+| Qwen3 0.6B, reading 512 tokens of 8,192 | 106 ms | 2.5 ms |
+| Qwen3 8B, reading 512 tokens of 2,048 | 87.6 ms | 0.91 ms |
+| Qwen3 8B, reading 512 tokens of 8,192 | 168 ms | 3.8 ms |
+| Qwen3 8B, writing 1 token after 2,048 | 0.18 ms | 0.05 ms |
+| Qwen3 8B, writing 1 token after 8,192 | 0.66 ms | 0.15 ms |
+
+The two versions give the same answers within about 0.1%.
+
+In the whole 0.6B model (`python measure.py --parts`):
+
+| Prompt | Reading, before and after | Writing, before and after |
+| --- | --- | --- |
+| 512 tokens | 5,289 to 19,407 tokens/s | 183 to 188 tokens/s |
+| 2,048 tokens | 778 to 15,864 tokens/s | 125 to 191 tokens/s |
+
+The gain is this large because piece 6 was written to be simple, not fast. llama.cpp has its own Flash Attention, so the comparison that counts is the whole model against llama.cpp. Piece 9 has it.
+
+One number in that run stands out: reading a 128-token prompt dropped to 2,215 tokens/s, from 9,040. I have not found out why.
