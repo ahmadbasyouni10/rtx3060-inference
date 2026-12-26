@@ -62,7 +62,7 @@ Each one is a pull request with its own readme.
 | 7 | [The token-writing kernel: matrix x vector](docs/7-mat-vec.md) | done |
 | 8 | [Flash Attention for the 3060](docs/8-flash-attention.md) | done |
 | 9 | [Qwen3 8B, and a fair race with llama.cpp](docs/9-race.md) | done |
-| 10 | [Many answers from one prompt](docs/10-many-answers.md) | timed, llama.cpp comparison next |
+| 10 | [Many answers from one prompt](docs/10-many-answers.md) | done |
 | 11 | [Start fewer kernels per token](docs/11-fewer-starts.md) | done |
 | 12 | [One call per token](docs/12-one-graph.md) | done |
 | 13 | [No small kernels between the big ones](docs/13-no-small-kernels.md) | done |

@@ -27,7 +27,7 @@ class Many(GpuModel):
         self.state = gpu.empty(streams * self.heads * 8)
         self.all_scores = gpu.empty(padded(streams) * self.vocabulary * 4)
         self.next, self.history = gpu.empty(streams * 4), gpu.empty(streams * (room + 1) * 4)
-        self.warps = 8  # per block of attention_shared: 4, 8 or 16. Larger blocks read the prompt fewer times
+        self.warps = 4  # per block of attention_shared: 4, 8 or 16. Larger blocks read the prompt fewer times but fill the card worse
 
     def clear(self):
         super().clear()
