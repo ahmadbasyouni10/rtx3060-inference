@@ -54,7 +54,7 @@ These ran on the emulator. `test_gpu_model` reads prompts of 9, 130 and more tha
 | Qwen3 0.6B, read 2,048 | **17,997** | 17,116 | 5% faster |
 | Qwen3 0.6B, write 128 | **510** | 407 | 25% faster |
 
-One RTX 3060 12 GB, the same Q4_K weights in both engines, one user, average of two runs each, taken in turns with nothing else on the GPU. This engine ran in WSL, llama.cpp b12973 on Windows with its Flash Attention on (`llama-bench -ngl 99 -fa 1 -p 512,2048 -n 128`). I have not measured how much the two systems differ.
+One RTX 3060 12 GB, the same Q4_K weights in both engines, one user, average of two runs each, taken in turns, with 0% other load on the GPU before and after every run. This engine ran in WSL, llama.cpp b12973 on Windows with its Flash Attention on (`llama-bench -ngl 99 -fa 1 -p 512,2048 -n 128`). I have not measured how much the two systems differ.
 
 - **Reading** got faster than with piece 14: from about 18,700 to 21,594 tokens per second for 512 tokens on the 0.6B model, and from about 16,100 to 17,997 for 2,048.
 - **The lead in writing with the 8B is small.** The runs were 71.0 and 71.1 against 69.6 and 69.6, so it repeats, but it is only 2%.
