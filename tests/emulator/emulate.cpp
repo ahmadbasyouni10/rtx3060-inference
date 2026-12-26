@@ -105,6 +105,7 @@ static void tensor_core(int warp) {
 }
 
 #include "../../engine/kernels/prefill.cu"
+#include "../../engine/kernels/steps.cu"
 
 static std::function<void()> body;
 static void entry() { body(); threads[current].done = true; swapcontext(&threads[current].context, &scheduler); }
@@ -159,5 +160,7 @@ extern "C" int emulate(const char* name, int blocks, int threads, int shared, vo
     const std::string n = name;
 #define KERNEL(k) if (n == #k) { run(blocks, threads, prepare(k, args)); return overflow ? 2 : 0; }
     KERNEL(quantize_fine) KERNEL(quantize_super) KERNEL(mul_mat_i2f) KERNEL(mul_mat_super)
+    KERNEL(embed) KERNEL(rms_norm) KERNEL(norm_rotate) KERNEL(store_values)
+    KERNEL(attention_direct) KERNEL(apply_gate) KERNEL(add) KERNEL(score)
     return 1;
 }
