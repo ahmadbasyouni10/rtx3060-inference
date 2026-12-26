@@ -7,9 +7,9 @@
 
 // 256 weights in 144 bytes.
 struct Block {
+    unsigned short d, dmin;    // 16-bit floats, see half_to_float
     unsigned char scales[12];  // see get_scales
     unsigned char qs[128];     // 4-bit weights. In each group of 32 bytes the low halves are weights 0-31, the high halves 32-63
-    unsigned short d, dmin;    // 16-bit floats, see half_to_float
 };
 
 __device__ __forceinline__ float half_to_float(unsigned short h) {
