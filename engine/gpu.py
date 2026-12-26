@@ -1,0 +1,111 @@
+"""A thin layer over NVIDIA's driver: compile a .cu file, move arrays, start kernels. No CUDA toolkit needed."""
+
+import ctypes
+import statistics
+from pathlib import Path
+
+import numpy as np
+
+KERNELS = Path(__file__).parent / "kernels"
+
+
+class Address(int):
+    """A place in GPU memory. Kernel arguments of this type are sent as 64-bit pointers, plain ints as 32-bit numbers."""
+
+    def __add__(self, count):
+        return Address(int(self) + count)
+
+
+def pack(args):
+    """Kernel arguments as the array of pointers the driver expects. Keep `values` alive while it is used."""
+    kinds = {int: ctypes.c_int32, float: ctypes.c_float, Address: ctypes.c_uint64}
+    values = [kinds[type(a)](a) for a in args]
+    return values, (ctypes.c_void_p * len(values))(*(ctypes.addressof(v) for v in values))
+
+
+def check(call, *args):
+    status, *values = call(*args)
+    if status.value:
+        raise RuntimeError(f"{call.__name__} failed: {status.name}")
+    return values[0] if len(values) == 1 else tuple(values)
+
+
+def compile_kernels(file):
+    from cuda.bindings import nvrtc
+
+    path = KERNELS / file
+    program = check(nvrtc.nvrtcCreateProgram, path.read_bytes(), path.name.encode(), 0, [], [])
+    options = [b"--gpu-architecture=compute_86", b"-std=c++17", b"-I" + str(KERNELS).encode()]
+    (status,) = nvrtc.nvrtcCompileProgram(program, len(options), options)
+    if status.value:
+        log = bytearray(check(nvrtc.nvrtcGetProgramLogSize, program))
+        check(nvrtc.nvrtcGetProgramLog, program, log)
+        raise RuntimeError(log.decode(errors="replace").rstrip("\0"))
+    ptx = bytearray(check(nvrtc.nvrtcGetPTXSize, program))
+    check(nvrtc.nvrtcGetPTX, program, ptx)
+    return ptx
+
+
+class Gpu:
+    def __init__(self):
+        from cuda.bindings import driver
+
+        self.cu = driver
+        check(driver.cuInit, 0)
+        self.device = device = check(driver.cuDeviceGet, 0)
+        self.context = check(driver.cuCtxCreate, 0, device)
+        most = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+        self.shared_limit = check(driver.cuDeviceGetAttribute, most, device)  # 101,376 bytes on the 3060
+        self.modules, self.kernels = {}, {}
+
+    def kernel(self, file, name):
+        if file not in self.modules:
+            ptx = compile_kernels(file)
+            image = (ctypes.c_char * len(ptx)).from_buffer(ptx)
+            self.modules[file] = check(self.cu.cuModuleLoadData, ctypes.addressof(image))
+        if name not in self.kernels:
+            kernel = check(self.cu.cuModuleGetFunction, self.modules[file], name.encode())
+            # Without this a kernel may use only 48 KB of shared memory.
+            limit = self.cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+            check(self.cu.cuFuncSetAttribute, kernel, limit, self.shared_limit)
+            self.kernels[name] = kernel
+        return self.kernels[name]
+
+    def launch(self, file, name, blocks, threads, shared, *args):
+        """Queue a kernel. It returns at once, kernels run in order, and download() waits for them."""
+        values, pointers = pack(args)
+        check(self.cu.cuLaunchKernel, self.kernel(file, name), blocks, 1, 1, threads, 1, 1, shared, 0, ctypes.addressof(pointers), 0)
+
+    def empty(self, size):
+        memory = check(self.cu.cuMemAlloc, size)
+        check(self.cu.cuMemsetD8, memory, 0, size)
+        return Address(int(memory))
+
+    def write(self, address, array):
+        array = np.ascontiguousarray(array)
+        check(self.cu.cuMemcpyHtoD, int(address), array.ctypes.data, array.nbytes)
+
+    def upload(self, array):
+        address = self.empty(array.nbytes)
+        self.write(address, array)
+        return address
+
+    def download(self, address, shape, dtype=np.float32):
+        out = np.empty(shape, dtype)
+        check(self.cu.cuMemcpyDtoH, out.ctypes.data, int(address), out.nbytes)
+        return out
+
+    def time(self, work, repeats=15, inner=4):
+        """Median milliseconds of one call, on the GPU's own clock."""
+        for _ in range(20):
+            work()  # lets the clock speed rise
+        start, stop = check(self.cu.cuEventCreate, 0), check(self.cu.cuEventCreate, 0)
+        times = []
+        for _ in range(repeats):
+            check(self.cu.cuEventRecord, start, 0)
+            for _ in range(inner):
+                work()
+            check(self.cu.cuEventRecord, stop, 0)
+            check(self.cu.cuEventSynchronize, stop)
+            times.append(check(self.cu.cuEventElapsedTime, start, stop) / inner)
+        return statistics.median(times)
