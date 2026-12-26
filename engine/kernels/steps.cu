@@ -13,18 +13,29 @@ __device__ __forceinline__ float block_sum(float v, float* scratch) {
     __syncthreads();  // so the caller may use scratch again
     return v;
 }
-// One block per token: unpack the token's row of the 4-bit embedding matrix. See four_bit.py for the format and to_strips()
-// there for where each weight sits.
+// Number i of a token's row in the 4-bit embedding matrix. See four_bit.py for the format and to_strips() there for where
+// each weight sits.
+__device__ __forceinline__ float embedded(const WeightStrip* table, int token, int i, int hidden) {
+    const int row = token % ROWS_STRIP, at = i % K_SB, sub = at / 32, place = at % 32;
+    const WeightStrip& w = table[(size_t)(token / ROWS_STRIP) * (hidden / K_SB) + i / K_SB];
+    const uint4& words = w.half[at / 128].q[at % 128 / 64][row / 16][row % 8 * 4 + place % 16 / 4];
+    const unsigned char pair = ((const unsigned char*)&words)[(place / 16 * 2 + row % 16 / 8) * 4 + place % 4];
+    return w.rest.d[row] * w.rest.ls[row][sub] * (sub % 2 ? pair >> 4 : pair & 15) - w.rest.dmin[row] * w.rest.lm[row][sub];
+}
+
+// One block per token.
 extern "C" __global__ void embed(const WeightStrip* table, const int* tokens, float* x, int hidden) {
-    const int token = tokens[blockIdx.x], row = token % ROWS_STRIP;
-    table += (size_t)(token / ROWS_STRIP) * (hidden / K_SB);
-    x += (size_t)blockIdx.x * hidden;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+        x[(size_t)blockIdx.x * hidden + i] = embedded(table, tokens[blockIdx.x], i, hidden);
+}
+
+// For a single token. Leaves the same things behind as mat_vec_add in mat_vec.cu.
+extern "C" __global__ void embed_one(const WeightStrip* table, const int* token, float* x, const float* scale, float* scaled, float* squares,
+                                     int hidden) {
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        const WeightStrip& w = table[i / K_SB];
-        const int at = i % K_SB, sub = at / 32, place = at % 32;
-        const uint4& words = w.half[at / 128].q[at % 128 / 64][row / 16][row % 8 * 4 + place % 16 / 4];
-        const unsigned char pair = ((const unsigned char*)&words)[(place / 16 * 2 + row % 16 / 8) * 4 + place % 4];
-        x[i] = w.rest.d[row] * w.rest.ls[row][sub] * (sub % 2 ? pair >> 4 : pair & 15) - w.rest.dmin[row] * w.rest.lm[row][sub];
+        const float v = embedded(table, *token, i, hidden), sum = sum_over(v * v, 32);
+        x[i] = v, scaled[i] = v * scale[i];
+        if (i % 32 == 0) squares[i / 32] = sum;
     }
 }
 
@@ -33,17 +44,6 @@ extern "C" __global__ void rms_norm(const float* x, const float* scale, float* o
     x += (size_t)blockIdx.x * hidden, out += (size_t)blockIdx.x * hidden;
     float squares = 0;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) squares += x[i] * x[i];
-    const float inv = 1.0f / sqrtf(block_sum(squares, (float*)shared_memory) / hidden + eps);
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] = x[i] * inv * scale[i];
-}
-
-// Writing one token does `add` and the next `rms_norm` in one go: x = x + y, then out = norm(x) * scale. One block.
-extern "C" __global__ void add_norm(float* x, const float* y, const float* scale, float* out, int hidden, float eps) {
-    float squares = 0;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        x[i] += y[i];
-        squares += x[i] * x[i];
-    }
     const float inv = 1.0f / sqrtf(block_sum(squares, (float*)shared_memory) / hidden + eps);
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] = x[i] * inv * scale[i];
 }
