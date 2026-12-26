@@ -58,6 +58,6 @@ Two runs, nothing else heavy on the GPU:
 
 The last three are the shapes of Qwen3 8B. The largest reaches 95% of the 314 GB/s that the card's memory can deliver.
 
-The first three are the shapes of Qwen3 0.6B, and they are far from the limit. The work is so short that the fixed cost of starting a kernel probably dominates. Piece 11 works on that.
+The first three are the shapes of Qwen3 0.6B. They look far from the limit, but these three numbers are not reliable: they vary a lot between runs, and the benchmark warmed up for less than a millisecond, so the card may still have been at its idle clock speed. It now warms up for half a second, and I have not repeated the runs yet. The fixed cost of starting a kernel also weighs more on such short work. Piece 11 looks at that.
 
 In the whole 0.6B model (`python measure.py --parts`), writing after a 512-token prompt went from 108 to 183 tokens per second. Answers and correlations are the same kind as in piece 6: the same next token as the CPU engine on all three questions.
