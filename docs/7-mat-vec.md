@@ -39,8 +39,25 @@ These ran on the emulator. They compare the kernel with numpy for rows shorter t
 
 I also compiled it for the 3060 and counted: about 1,300 instructions per warp for every 4,864 bytes of weights. At full speed that is around 40% of the time memory needs to deliver them, so arithmetic should not be the limit.
 
-**Not done yet:** timing on the 3060. This is the command for it:
+## On the 3060
 
 ```
-python -m bench.mat_vec
+$ python -m bench.mat_vec
 ```
+
+Two runs, nothing else heavy on the GPU:
+
+| Matrix | Time | Weights read per second |
+| --- | --- | --- |
+| 1024 x 1024 | 0.009 and 0.012 ms | 63 and 48 GB/s |
+| 3072 x 1024 | 0.018 and 0.011 ms | 98 and 159 GB/s |
+| 1024 x 3072 | 0.016 and 0.013 ms | 111 and 136 GB/s |
+| 4096 x 4096 | 0.036 ms | 260 and 264 GB/s |
+| 12288 x 4096 | 0.095 ms | 299 and 298 GB/s |
+| 4096 x 12288 | 0.098 ms | 288 GB/s |
+
+The last three are the shapes of Qwen3 8B. The largest reaches 95% of the 314 GB/s that the card's memory can deliver.
+
+The first three are the shapes of Qwen3 0.6B, and they are far from the limit. The work is so short that the fixed cost of starting a kernel probably dominates. Piece 11 works on that.
+
+In the whole 0.6B model (`python measure.py --parts`), writing after a 512-token prompt went from 108 to 183 tokens per second. Answers and correlations are the same kind as in piece 6: the same next token as the CPU engine on all three questions.
