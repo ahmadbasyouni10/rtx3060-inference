@@ -31,7 +31,7 @@ Piece 8 keeps a running softmax: the maximum `m`, the sum `l` and the weighted v
 2. `attention_shared`: all streams continue over the prompt together, as in `attention_many`.
 
 - **Matrix times vector becomes matrix times matrix.** For one stream, `K q` uses each key once. A block of 8 warps holds 64 streams x 2 query heads, so `K Qᵀ` uses each key 128 times. The limit moves from memory to the tensor cores, and 128 streams read the prompt twice per step instead of 128 times.
-- **The same code as pieces 7 and 8.** `one_query` and `many_queries` are templates now, and the old kernels are two of their versions. The only change inside a step is the mask: tokens of one text may each see one position more than the one before, but streams all see the whole prompt.
+- **The same code as piece 8.** `one_query` and `many_queries` are templates now, and the old kernels are two of their versions. The only change inside a step is the mask: tokens of one text may each see one position more than the one before, but streams all see the whole prompt.
 - **`choose` samples on the GPU.** Adding Gumbel noise, `-log(-log(u))` with `u` random between 0 and 1, to the scores and taking the largest is an exact draw from the softmax. Tokens never visit the CPU, so it can queue kernels ahead.
 
 Expected with a 2,048-token prompt and 128 streams: roughly 8 to 15 ms per step against about 105 ms, so 7 to 13x. The unknown is the cost of starting about 600 kernels per step under WSL.
