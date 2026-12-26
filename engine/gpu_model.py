@@ -1,7 +1,6 @@
 """Piece 6: the model on the GPU. Same steps as reference.py, same answers up to rounding.
 
-Weights in the layers are 4-bit. Every multiply by them goes through the kernel of piece 5, which works on 128 tokens at
-a time. That suits reading a prompt. Writing sends one token and pays for 128, which piece 7 fixes.
+Weights in the layers are 4-bit. Reading a prompt multiplies by them with the kernel of piece 5, writing with piece 7's.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +9,7 @@ import numpy as np
 
 from engine.four_bit import quantize, to_strips
 from engine.gpu import Gpu
+from engine.mat_vec import mat_vec
 from engine.prefill import SUPER, multiply, round_activations
 
 CHUNK = 512  # prompt tokens read at a time
@@ -63,13 +63,18 @@ class GpuModel:
     def step(self, name, blocks, *args, threads=256, shared=0):
         self.gpu.launch("steps.cu", name, blocks, threads, shared, *args)
 
-    def round(self, x, count, width):
-        """The matrices that share an input share its rounding."""
-        round_activations(self.gpu, x, self.rounded, count, width)
+    def set_input(self, x, count, width):
+        """Choose the input of the next multiplies. The matrices that share an input share its rounding."""
+        self.input = x
+        if count > 1:
+            round_activations(self.gpu, x, self.rounded, count, width)
 
     def multiply(self, weights, out, count, rows, columns):
-        """out = weights x the activations rounded last."""
-        multiply(self.gpu, weights, self.rounded, out, count, rows, columns)
+        """out = weights x the input chosen last."""
+        if count > 1:
+            multiply(self.gpu, weights, self.rounded, out, count, rows, columns)
+        else:
+            mat_vec(self.gpu, weights, self.input, out, rows, columns)
 
     def norm(self, x, scale, out, count):
         self.step("rms_norm", count, x, scale, out, self.hidden, self.eps, shared=32)
@@ -78,7 +83,7 @@ class GpuModel:
         w, b, start = self.weights[layer], self.buffer, self.position
         keys, values = self.cache[layer]
         heads, kv = self.heads, self.kv_heads
-        self.round(b["normed"], count, self.hidden)
+        self.set_input(b["normed"], count, self.hidden)
         for n, h in ("q", heads), ("k", kv), ("v", kv):
             self.multiply(w[f"self_attn.{n}_proj"], b[n], count, h * self.head, self.hidden)
 
@@ -89,16 +94,16 @@ class GpuModel:
         shared = (4 + self.head + start + count) * 4
         self.step("attention_direct", count * heads, b["q"], keys, values, b["mixed"], heads, kv, self.context, start, threads=128, shared=shared)
 
-        self.round(b["mixed"], count, heads * self.head)
+        self.set_input(b["mixed"], count, heads * self.head)
         self.multiply(w["self_attn.o_proj"], b["out"], count, self.hidden, heads * self.head)
 
     def feed_forward(self, layer, count):
         w, b = self.weights[layer], self.buffer
-        self.round(b["normed"], count, self.hidden)
+        self.set_input(b["normed"], count, self.hidden)
         self.multiply(w["mlp.gate_proj"], b["gate"], count, self.wide, self.hidden)
         self.multiply(w["mlp.up_proj"], b["up"], count, self.wide, self.hidden)
         self.step("apply_gate", ceil(count * self.wide, 256), b["gate"], b["up"], count * self.wide)
-        self.round(b["gate"], count, self.wide)
+        self.set_input(b["gate"], count, self.wide)
         self.multiply(w["mlp.down_proj"], b["out"], count, self.hidden, self.wide)
 
     def forward(self, tokens):

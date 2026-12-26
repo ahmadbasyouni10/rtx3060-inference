@@ -14,6 +14,7 @@ pip install -r requirements-gpu.txt     # the rest needs the RTX 3060
 python -m bench.prefill                 # check and time the prompt-reading kernel
 python generate.py "What is a GPU?" --gpu
 python measure.py                       # GPU answers against the CPU, then speed
+python -m bench.mat_vec                 # check and time the token-writing kernel
 ```
 
 ## How a question becomes an answer
@@ -43,6 +44,6 @@ Each one is a pull request with its own readme.
 | 4 | [Shrink the weights to 4 bits](docs/4-four-bit.md) | done |
 | 5 | [The prompt-reading kernel: matrix x matrix](docs/5-prefill-kernel.md) | done |
 | 6 | [The whole model on the GPU](docs/6-gpu-model.md) | done |
-| 7 | The token-writing kernel: matrix x vector | |
+| 7 | [The token-writing kernel: matrix x vector](docs/7-mat-vec.md) | done |
 | 8 | Flash Attention for the 3060 | |
 | 9 | Qwen3 8B, and a fair race with llama.cpp | |

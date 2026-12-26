@@ -1,0 +1,76 @@
+// Writing one token: y = W * x, with 4-bit weights and one column of activations.
+//
+// Every weight is read from VRAM once and used once, so memory bandwidth is the limit and the arithmetic only has to keep
+// up. Activations stay in float32: there is no rounding step, and the tensor cores are not needed.
+//
+// One block handles one strip of 32 rows. Its 8 warps split the strip lengthwise: warp i takes every 8th super-block of
+// 256 weights, starting at i. Each warp ends with a partial sum for all 32 rows, and the block adds the 8 of them up.
+
+#include "common.h"
+
+#define WARPS 8
+
+__device__ __forceinline__ float byte_to_float(u32 v, int i) { return (float)((v >> (8 * i)) & 0xFF); }
+
+// Four 4-bit weights, one per byte, times four activations.
+__device__ __forceinline__ float dot4(u32 q, float4 x) {
+    return byte_to_float(q, 0) * x.x + byte_to_float(q, 1) * x.y + byte_to_float(q, 2) * x.z + byte_to_float(q, 3) * x.w;
+}
+
+extern "C" __global__ void mat_vec(const WeightStrip* weights, const float* x, float* y, int K) {
+    float* partial = (float*)shared_memory;  // [warp][row]
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, groups = K / K_SB;
+    weights += (size_t)blockIdx.x * groups;
+
+    // The strip layout gives each thread 4 rows, and 8 of every 32 weights in them: positions `first` to `first + 3`, and
+    // the same 16 further on. The 4 threads with the same lane / 4 share the rows and cover all 32 positions.
+    const int first = lane % 4 * 4;
+    const int rows[4] = {lane / 4, lane / 4 + 8, lane / 4 + 16, lane / 4 + 24};
+    float sum[4] = {};
+
+    for (int sb = warp; sb < groups; sb += WARPS) {
+        const WeightStrip& w = weights[sb];
+        uint4 q[4][2];  // [64 weights][rows 0-15 or 16-31]
+        float d[4], dmin[4];
+        uint2 ls[4], lm[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+#pragma unroll
+            for (int tile = 0; tile < 2; ++tile) q[g][tile] = w.half[g / 2].q[g % 2][tile][lane];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            d[r] = w.rest.d[rows[r]], dmin[r] = w.rest.dmin[rows[r]];
+            ls[r] = *(const uint2*)w.rest.ls[rows[r]], lm[r] = *(const uint2*)w.rest.lm[rows[r]];
+        }
+
+        float scaled[4] = {}, minimums[4] = {};
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {  // 32 weights share a scale
+            const float* here = x + sb * K_SB + b * 32 + first;
+            const float4 x0 = *(const float4*)here, x1 = *(const float4*)(here + 16);
+            const float x_sum = x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint4 both = q[b / 2][r / 2];
+                const u32 q0 = (r % 2 ? both.y : both.x) >> (b % 2 * 4) & 0x0F0F0F0Fu;
+                const u32 q1 = (r % 2 ? both.w : both.z) >> (b % 2 * 4) & 0x0F0F0F0Fu;
+                scaled[r] += byte_to_float(b < 4 ? ls[r].x : ls[r].y, b % 4) * (dot4(q0, x0) + dot4(q1, x1));
+                minimums[r] += byte_to_float(b < 4 ? lm[r].x : lm[r].y, b % 4) * x_sum;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) sum[r] += d[r] * scaled[r] - dmin[r] * minimums[r];
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float all = sum_over(sum[r], 4);
+        if (lane % 4 == 0) partial[warp * 32 + rows[r]] = all;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float total = 0;
+        for (int i = 0; i < WARPS; ++i) total += partial[i * 32 + lane];
+        y[blockIdx.x * ROWS_STRIP + lane] = total;
+    }
+}

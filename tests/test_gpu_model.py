@@ -40,7 +40,7 @@ class TinyFile:
 
 
 class RoundedTable:
-    """Stands in for a weight table in reference.py and rounds the activations the way quantize_super does."""
+    """Stands in for a weight table in reference.py and rounds a prompt's activations the way quantize_super does."""
 
     __array_ufunc__ = None  # makes `x @ table` ask this class
 
@@ -48,6 +48,8 @@ class RoundedTable:
         self.table, self.T = restore(quantize(table)), self
 
     def __rmatmul__(self, x):
+        if len(x) == 1:  # writing does not round
+            return x @ self.table.T
         groups = x.reshape(len(x), -1, 256)
         step = np.abs(groups).max(-1, keepdims=True) / np.float32(127)
         return (np.rint(groups * (1 / step)) * step).reshape(x.shape) @ self.table.T
