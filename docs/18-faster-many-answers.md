@@ -2,7 +2,7 @@
 
 **Code:** `engine/many.py`, `multiply_few` in `engine/prefill.py`, `mul_mat_narrow` in `engine/kernels/prefill.cu`, `store_streams` and `attention_merge` in `engine/kernels/attention.cu`. **Run:** `python -m bench.many --shapes --split --parts` (needs the RTX 3060)
 
-The block shapes are timed. The tokens per second are not final: the first runs shared the card with other programs.
+**Result:** for many answers to one prompt, 1.5 to 2.9 times the total writing speed of llama.cpp's fastest setting, now also with 32 answers. [Numbers and conditions](#results).
 
 ## The problem
 
@@ -94,10 +94,38 @@ I also compiled the kernels for the 3060 without a card. `mul_mat_narrow` uses 1
 
 On the 3060, with `REAL_GPU=1`, `tests.test_many` and `tests.test_prefill` pass too.
 
-**Not done yet:** clean speed runs with the final choices, and the comparison of the scores with the CPU engine. These are the commands for it:
+## Results
+
+Qwen3 0.6B in Q4_K, one prompt shared by all streams, 128 tokens written per stream. Total written tokens per second, two runs each. Ratios use the average of this engine's two runs:
+
+| Prompt | Streams | Piece 10 | Now | llama.cpp | Against llama.cpp's better run | Each stream reads the prompt itself | Gain from sharing |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 32 | 3,105 | **6,878, 7,151** | 4,398, 4,396 | 1.6x | 5,730, 5,892 | 1.2x |
+| 512 | 128 | 8,766 | **10,760, 11,185** | 4,941, 4,926 | 2.2x | 7,543, 7,622 | 1.4x |
+| 512 | 256 | 10,443 | **11,373, 11,448** | 3,901, 3,884 | 2.9x | 7,605, 7,792 | 1.5x |
+| 2,048 | 32 | 2,540 | **6,173, 5,891** | 4,063, 4,059 | 1.5x | 2,678, 2,716 | 2.2x |
+| 2,048 | 128 | 6,994 | **8,572, 9,053** | 4,610, 4,594 | 1.9x | 2,011, 1,941 | 4.5x |
+| 2,048 | 256 | 8,083 | **9,568, 9,095** | 3,683, 3,665 | 2.5x | 1,805, 1,761 | 5.2x |
+| 4,096 | 32 | 2,042 | **5,442, 5,433** | 3,683, 3,675 | 1.5x | 1,562, 1,528 | 3.5x |
+| 4,096 | 128 | 5,478 | **7,343, 7,123** | 4,237, 4,227 | 1.7x | 887, 847 | 8.3x |
+| 4,096 | 256 | 6,193 | **7,941, 7,256** | 3,405, 3,410 | 2.2x | 807, 794 | 9.5x |
+
+The conditions:
+
+- **This engine's runs were not on a quiet card.** Discord used up to 76% of it at moments, and VS Code up to 26%. A quiet run may be faster.
+- llama.cpp is build b12973 with `LLAMA_KV_ROWS_DISABLE=1`, its fastest setting here. It ran on a quiet card, in an earlier session and not in turns with this engine.
+- This engine ran in WSL, llama.cpp on Windows.
+- This engine samples at temperature 0.7 on the GPU. llama.cpp's benchmark does not sample, and copies all scores to the CPU at each step.
+- This is writing speed for one small model and one shared prompt. Reading the prompt is not included, and it says nothing about a single answer.
+
+**Is it a 10x?** Not against llama.cpp. The largest factor is the last column: 9.5x with a 4,096-token prompt and 256 streams, against the same engine when every stream reads the prompt for itself. That idea is known: [piece 10](10-many-answers.md) names the papers.
+
+**Are the answers right?** On the same text, the scores after 48 tokens correlate with the CPU engine's by 0.9933 or more, 0.9984 in the median. In 2 of the 48 the best token differs, and there the two candidates are at most 0.10 apart. Piece 10 explains why 8-bit rounding does that.
 
 ```
 REAL_GPU=1 python -m unittest tests.test_many tests.test_prefill
-python -m bench.many
-python -m bench.many --speed --shapes --split --parts --model qwen3-0.6b-q4k.gguf
+python -m bench.many --model qwen3-0.6b-q4k.gguf
+python -m bench.many --speed --model qwen3-0.6b-q4k.gguf
 ```
+
+**Still to do:** a run on a quiet card, in turns with llama.cpp.
