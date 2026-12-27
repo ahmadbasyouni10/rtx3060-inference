@@ -78,19 +78,20 @@ class GpuModelTest(unittest.TestCase):
     def compare(self, *parts):
         """Read the parts one after another and compare every token.
 
-        A float error of one part in ten million can push an activation over the edge to the next 8-bit step. In this
-        random model that moves a few tokens by up to 4%, and nudging the reference's own input does the same. So
-        half of the tokens have to match closely, and the others have to be near.
+        Flash Attention works in FP16, so its results differ by a few parts in ten thousand. That is enough to push many
+        activations over the edge to the next 8-bit step, and this random model has nothing to smooth it out: nudging
+        the reference's own attention by as much moves a typical token by about 2%. A real mistake moves it by far more.
+        The strict comparisons are in test_prefill, test_mat_vec and test_attention.
         """
         self.model.clear(), self.reference.clear()
         errors = []
         for tokens in parts:
             got, want = self.model.forward(tokens), self.reference.forward(tokens)
-            self.assertLess(np.abs(got - want).max(), 0.1 * np.abs(want).max())
+            self.assertLess(np.abs(got - want).max(), 0.15 * np.abs(want).max())
             last = self.model.gpu.download(self.model.buffer["out"], self.reference.last.shape)
             errors += (np.abs(last - self.reference.last).max(1) / np.abs(self.reference.last).max()).tolist()
-        self.assertLess(max(errors), 0.1)
-        self.assertLess(np.median(errors), 1e-5)
+        self.assertLess(max(errors), 0.15)
+        self.assertLess(np.median(errors), 0.05)
 
     def tokens(self, count):
         return np.random.default_rng(count).integers(0, 300, count).tolist()
@@ -109,7 +110,7 @@ class GpuModelTest(unittest.TestCase):
         got = self.model.forward(tokens)
         self.reference.forward(tokens[:512])
         want = self.reference.forward(tokens[512:])
-        self.assertLess(np.abs(got - want).max(), 0.1 * np.abs(want).max())
+        self.assertLess(np.abs(got - want).max(), 0.15 * np.abs(want).max())
 
     def test_too_long(self):
         self.model.clear()

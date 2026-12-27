@@ -57,7 +57,7 @@ class Gpu:
         self.context = check(driver.cuCtxCreate, 0, device)
         most = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
         self.shared_limit = check(driver.cuDeviceGetAttribute, most, device)  # 101,376 bytes on the 3060
-        self.modules, self.kernels = {}, {}
+        self.modules, self.kernels, self.memory = {}, {}, []
 
     def kernel(self, file, name):
         if file not in self.modules:
@@ -79,8 +79,15 @@ class Gpu:
 
     def empty(self, size):
         memory = check(self.cu.cuMemAlloc, size)
+        self.memory.append(memory)
         check(self.cu.cuMemsetD8, memory, 0, size)
         return Address(int(memory))
+
+    def reset(self):
+        """Give back all memory. Every address handed out before is invalid afterwards."""
+        check(self.cu.cuCtxSynchronize)
+        while self.memory:
+            check(self.cu.cuMemFree, self.memory.pop())
 
     def write(self, address, array):
         array = np.ascontiguousarray(array)

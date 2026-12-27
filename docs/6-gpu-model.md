@@ -37,6 +37,8 @@ A prompt is read in chunks of 512 tokens. All buffers are allocated once, at sta
 
 The KV cache is float32: 28 layers x 2 x 8 heads x 128 numbers x 4 bytes = 229 KB per token, so 940 MB for 4,096 tokens.
 
+(Piece 8 later halves this and replaces `norm_rotate`, `store_values` and `attention_direct`.)
+
 ## Commands I ran
 
 ```
