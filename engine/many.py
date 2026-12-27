@@ -18,7 +18,7 @@ from engine.prompt import ReadPrompt
 # What the kernels read from GPU memory, because it changes and the arguments of a recorded kernel can't. `Now` in common.h.
 NOW = np.dtype([("prompt", "i4"), ("length", "i4"), ("seed", "i4"), ("temperature", "f4")])
 
-PARTS = 1, 2, 3, 4, 7
+PARTS = 1, 2, 3, 7
 
 
 class Step(ReadPrompt):
@@ -91,7 +91,7 @@ class Many(GpuModel):
 
         def cost(parts):
             rounds = ceil(self.blocks_per_part(streams) * parts, room)
-            return 0.07 * length * rounds / parts + (0.055 * streams * parts if parts > 1 else 0)
+            return 0.07 * length * rounds / parts + (0.06 * streams * parts if parts > 1 else 0)
 
         return min(PARTS, key=cost)
 

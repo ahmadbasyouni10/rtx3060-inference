@@ -46,16 +46,21 @@ By the calculation 32 x 32 should often have won. It never clearly did, so I rem
 
 **The prompt is cut into parts.** Attention walks over the prompt and keeps three numbers per query: the largest score m, the sum l and the weighted values o. Two halves of a prompt can do that independently, in different blocks at the same time. `attention_merge` then puts the parts together: the common maximum is `m = max(m_p)`, each part counts with the weight `exp(m_p - m)`, and the answer is `sum(o_p * weight) / sum(l_p * weight)`. That is the exact softmax over the whole prompt, not an approximation. With 32 streams, 7 parts give 56 blocks, and two of them fit in each SM.
 
-Every part is also one more result to store and merge, so more is not always better. `best_parts` weighs the two with a small formula whose two constants I fitted to the first `--split` run. Microseconds per layer, bold is what the engine now picks:
+Every part is also one more result to store and merge, so more is not always better. `best_parts` weighs the two with a small formula whose two constants I fitted to two `--split` runs. Microseconds per layer in the second run, bold is what the engine now picks:
 
 | Prompt | Streams | 1 part | 2 | 3 | 4 | 7 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 32 | 51 | 28 | 29 | **27** | 28 |
-| 512 | 256 | **95** | 98 | 108 | 118 | 160 |
-| 2,048 | 32 | 130 | 71 | 52 | 59 | **48** |
-| 2,048 | 128 | 190 | 161 | **146** | 147 | 159 |
-| 4,096 | 32 | 245 | 129 | 91 | 101 | **74** |
-| 4,096 | 256 | 574 | 478 | 457 | **484** | 496 |
+| 512 | 32 | 45 | 28 | **23** | 27 | 27 |
+| 512 | 128 | **62** | 60 | 62 | 66 | 87 |
+| 512 | 256 | **96** | 97 | 109 | 119 | 162 |
+| 2,048 | 32 | 131 | 72 | 53 | 59 | **49** |
+| 2,048 | 128 | 191 | 163 | **148** | 147 | 159 |
+| 2,048 | 256 | 301 | 262 | **261** | 276 | 311 |
+| 4,096 | 32 | 247 | 129 | 92 | 103 | **75** |
+| 4,096 | 128 | 364 | 301 | **261** | 258 | 257 |
+| 4,096 | 256 | 577 | 480 | **459** | 486 | 499 |
+
+4 parts are never clearly the best, so the engine does not consider them. The first run gave nearly the same numbers.
 
 **One graph per step.** As in pieces 12 and 16, all kernels of a step are recorded once, and one call starts them. The arguments of a recorded kernel can't change, so what does change sits in GPU memory in a struct called `Now`: the prompt's length, the number of tokens written so far, the seed and the temperature. The last kernels of the graph raise the count and choose the next tokens, so the CPU does nothing between steps.
 
