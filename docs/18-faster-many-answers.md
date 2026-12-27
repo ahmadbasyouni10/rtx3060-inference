@@ -44,7 +44,18 @@ Microseconds per multiply on the 3060, Qwen3 0.6B, the first of two runs. Bold i
 
 By the calculation 32 x 32 should often have won. It never clearly did, so I removed it. For the other three the choice is within 10% of the best in both runs, also with 64 and 256 streams. The one exception is gate and up with 64 streams in the first run: 28 against 24.
 
-**The prompt is cut into parts.** Attention walks over the prompt and keeps three numbers per query: the largest score m, the sum l and the weighted values o. Two halves of a prompt can do that independently, in different blocks at the same time. `attention_merge` then puts the parts together: the common maximum is `m = max(m_p)`, each part counts with the weight `exp(m_p - m)`, and the answer is `sum(o_p * weight) / sum(l_p * weight)`. That is the exact softmax over the whole prompt, not an approximation. With 32 streams, 7 parts give 56 blocks, and two of them fit in each SM. `best_parts` picks 1, 2, 3, 4 or 7 with the same kind of calculation. Parts cost an extra kernel, so `--split` has to confirm the choice.
+**The prompt is cut into parts.** Attention walks over the prompt and keeps three numbers per query: the largest score m, the sum l and the weighted values o. Two halves of a prompt can do that independently, in different blocks at the same time. `attention_merge` then puts the parts together: the common maximum is `m = max(m_p)`, each part counts with the weight `exp(m_p - m)`, and the answer is `sum(o_p * weight) / sum(l_p * weight)`. That is the exact softmax over the whole prompt, not an approximation. With 32 streams, 7 parts give 56 blocks, and two of them fit in each SM.
+
+Every part is also one more result to store and merge, so more is not always better. `best_parts` weighs the two with a small formula whose two constants I fitted to the first `--split` run. Microseconds per layer, bold is what the engine now picks:
+
+| Prompt | Streams | 1 part | 2 | 3 | 4 | 7 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 32 | 51 | 28 | 29 | **27** | 28 |
+| 512 | 256 | **95** | 98 | 108 | 118 | 160 |
+| 2,048 | 32 | 130 | 71 | 52 | 59 | **48** |
+| 2,048 | 128 | 190 | 161 | **146** | 147 | 159 |
+| 4,096 | 32 | 245 | 129 | 91 | 101 | **74** |
+| 4,096 | 256 | 574 | 478 | 457 | **484** | 496 |
 
 **One graph per step.** As in pieces 12 and 16, all kernels of a step are recorded once, and one call starts them. The arguments of a recorded kernel can't change, so what does change sits in GPU memory in a struct called `Now`: the prompt's length, the number of tokens written so far, the seed and the temperature. The last kernels of the graph raise the count and choose the next tokens, so the CPU does nothing between steps.
 
@@ -76,11 +87,12 @@ These ran on the emulator, which checks results and not speed. `test_small_block
 
 I also compiled the kernels for the 3060 without a card. `mul_mat_narrow` uses 128 registers, which the table above counts on.
 
-On the 3060, `tests.test_many` and `tests.test_prefill` passed before the prompt was cut into parts.
+On the 3060, with `REAL_GPU=1`, `tests.test_many` and `tests.test_prefill` pass too.
 
-**Not done yet:** the 3060 with parts, and clean speed runs. These are the commands for it:
+**Not done yet:** clean speed runs with the final choices, and the comparison of the scores with the CPU engine. These are the commands for it:
 
 ```
 REAL_GPU=1 python -m unittest tests.test_many tests.test_prefill
+python -m bench.many
 python -m bench.many --speed --shapes --split --parts --model qwen3-0.6b-q4k.gguf
 ```
