@@ -32,6 +32,26 @@ python -m bench.attention               # check and time attention
 python -m bench.many                    # 128 answers at once
 ```
 
+## Repeat the race
+
+Both engines run the same converted file, because a Q4_K_M file mixes 4-bit and 6-bit matrices and this engine reads only 4-bit ones ([why](docs/9-race.md)). For the 0.6B model, in WSL or Linux with an RTX 3060 12 GB:
+
+```bash
+curl -L -o models/Qwen3-0.6B-Q4_K_M.gguf https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf
+python -m engine.gguf models/Qwen3-0.6B-Q4_K_M.gguf models/qwen3-0.6b-q4k.gguf
+python measure.py --speed --model models/qwen3-0.6b-q4k.gguf
+llama-bench -m models/qwen3-0.6b-q4k.gguf -ngl 99 -fa 1 -p 512,2048 -n 128
+```
+
+`llama-bench` came from llama.cpp's [release b12973](https://github.com/ggml-org/llama.cpp/releases/tag/b12973), `llama-b12973-bin-win-cuda-12.4-x64.zip`. The 8B model works the same way, with `Qwen3-8B-Q4_K_M.gguf` from `unsloth/Qwen3-8B-GGUF`. Files behind those links can change, so these are the SHA-256 checksums of the ones I used:
+
+```
+ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a  Qwen3-0.6B-Q4_K_M.gguf
+120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4  Qwen3-8B-Q4_K_M.gguf
+```
+
+Close other programs that use the GPU first. A browser or a chat app is enough to change the numbers by several percent.
+
 ## How a question becomes an answer
 
 ```
@@ -69,5 +89,5 @@ Each one is a pull request with its own readme.
 | 14 | [Every byte counts: a tighter weight layout](docs/14-tight-weights.md) | done |
 | 15 | [Smaller blocks for the token-writing kernel](docs/15-smaller-blocks.md) | done, no clear gain |
 | 16 | [Read prompts in fuller rounds](docs/16-fuller-rounds.md) | done |
-| 17 | [The right block size for each matrix](docs/17-block-per-matrix.md) | ready to time |
+| 17 | [The right block size for each matrix](docs/17-block-per-matrix.md) | done |
 | 18 | [A faster step for many answers](docs/18-faster-many-answers.md) | ready to time |
