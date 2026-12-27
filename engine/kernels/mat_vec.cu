@@ -3,12 +3,12 @@
 // Every weight is read from VRAM once and used once, so memory bandwidth is the limit and the arithmetic only has to keep
 // up. Activations stay in float32: there is no rounding step, and the tensor cores are not needed.
 //
-// One block handles one strip of 32 rows. Its 8 warps split the strip lengthwise: warp i takes every 8th super-block of
-// 256 weights, starting at i. Each warp ends with a partial sum for all 32 rows, and the block adds the 8 of them up.
+// One block handles one strip of 32 rows. Its 4 warps split the strip lengthwise: warp i takes every 4th super-block of
+// 256 weights, starting at i. Each warp ends with a partial sum for all 32 rows, and the block adds the 4 of them up.
 
 #include "common.h"
 
-#define WARPS 8
+#define WARPS 4  // the same as in engine/mat_vec.py
 
 __device__ __forceinline__ float byte_to_float(u32 v, int i) { return (float)((v >> (8 * i)) & 0xFF); }
 
@@ -17,7 +17,7 @@ __device__ __forceinline__ float dot4(u32 q, float4 x) {
     return byte_to_float(q, 0) * x.x + byte_to_float(q, 1) * x.y + byte_to_float(q, 2) * x.z + byte_to_float(q, 3) * x.w;
 }
 
-// What one warp adds to its strip: partial[warp][row] for 32 rows. `warp` is 0 to 7.
+// What one warp adds to its strip: partial[warp][row] for 32 rows. `warp` is 0 to 3.
 __device__ __forceinline__ void multiply_part(const WeightStrip* weights, const float* x, float* partial, int K, int warp) {
     const int lane = threadIdx.x % 32;
     // The strip layout gives each thread 4 rows, and 8 of every 32 weights in them: positions `first` to `first + 3`, and
@@ -63,7 +63,7 @@ __device__ __forceinline__ void multiply_part(const WeightStrip* weights, const 
     }
 }
 
-// The 8 parts of one row, added up.
+// The 4 parts of one row, added up.
 __device__ __forceinline__ float total(const float* partial, int row) {
     float sum = 0;
     for (int i = 0; i < WARPS; ++i) sum += partial[i * 32 + row];
@@ -113,9 +113,8 @@ extern "C" __global__ void norm_mat_vec(const WeightStrip* weights, const float*
 }
 
 // Both halves of the MLP: y = silu(gate * v) * (up * v), with v = scaled / rms(x). The two matrices follow each other in
-// memory, `rows` rows each. Warps 0-7 of a block compute a strip of `gate`, warps 8-15 the same strip of `up`.
-// With at most 64 registers per thread, two of these large blocks fit on an SM at the same time.
-extern "C" __global__ __maxnreg__(64) void norm_mat_vec_gated(const WeightStrip* weights, const float* scaled, const float* squares, float* y,
+// memory, `rows` rows each. Warps 0-3 of a block compute a strip of `gate`, warps 4-7 the same strip of `up`.
+extern "C" __global__ void norm_mat_vec_gated(const WeightStrip* weights, const float* scaled, const float* squares, float* y,
                                                               int rows, int K, float eps) {
     float* partial = (float*)shared_memory;  // [gate or up][warp][row]
     const int warp = threadIdx.x / 32, part = warp / WARPS;

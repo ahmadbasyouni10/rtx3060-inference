@@ -12,7 +12,7 @@ from tests.test_prefill import random_blocks
 
 class MatVecTest(unittest.TestCase):
     def test_matches_numpy(self):
-        """Fewer, exactly as many, and more super-blocks per row than the 8 warps of a block."""
+        """1, 4, 8 and 12 super-blocks per row, for a block of 4 warps."""
         for rows, columns in (128, 256), (256, 1024), (128, 2048), (128, 3072):
             with self.subTest(rows=rows, columns=columns):
                 gpu, rng = test_gpu(), np.random.default_rng(columns)

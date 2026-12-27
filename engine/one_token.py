@@ -5,6 +5,8 @@ layer is only five kernels, and the driver gets the whole list once, as a graph.
 Nothing in the list may change, so the kernels read the token's number and position from GPU memory.
 """
 
+from engine.mat_vec import blocks
+
 
 class OneToken:
     def __init__(self, m):
@@ -23,7 +25,7 @@ class OneToken:
             self.add("attention.cu", "attention_step", m.kv_heads, 512, 35328, qkv, w["self_attn.q_norm"], w["self_attn.k_norm"], m.turns,
                      m.queries, cache, m.tokens, mixed, m.kv_heads, flash.share, flash.strips, m.eps)
             self.multiply_add(w["self_attn.o_proj"], mixed, width, w["post_attention_layernorm"])
-            self.add("mat_vec.cu", "norm_mat_vec_gated", m.wide // 32, 512, 2048, w["mlp.gate_proj"], self.scaled, self.squares, gate,
+            self.add("mat_vec.cu", "norm_mat_vec_gated", *blocks(m.wide, 2), w["mlp.gate_proj"], self.scaled, self.squares, gate,
                      m.wide, m.hidden, m.eps)
             self.multiply_add(w["mlp.down_proj"], gate, m.wide, next_scale)
         self.norm_multiply(m.output, m.scores, m.vocabulary)
@@ -34,11 +36,11 @@ class OneToken:
 
     def norm_multiply(self, weights, out, rows):
         """out = weights x norm(x)"""
-        self.add("mat_vec.cu", "norm_mat_vec", rows // 32, 256, 1024, weights, self.scaled, self.squares, out, self.m.hidden, self.m.eps)
+        self.add("mat_vec.cu", "norm_mat_vec", *blocks(rows), weights, self.scaled, self.squares, out, self.m.hidden, self.m.eps)
 
     def multiply_add(self, weights, vector, columns, next_scale):
         """x = x + weights x vector"""
-        self.add("mat_vec.cu", "mat_vec_add", self.m.hidden // 32, 256, 1024, weights, vector, self.x, next_scale, self.scaled, self.squares, columns)
+        self.add("mat_vec.cu", "mat_vec_add", *blocks(self.m.hidden), weights, vector, self.x, next_scale, self.scaled, self.squares, columns)
 
     def run(self):
         self.gpu.play(self.recording)

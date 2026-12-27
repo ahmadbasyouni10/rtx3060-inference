@@ -6,12 +6,13 @@ import numpy as np
 
 from engine.attention import Attention
 from engine.four_bit import restore, to_strips
+from engine.mat_vec import blocks as shape
 from engine.reference import rms_norm
 from tests.emulated_gpu import test_gpu
 from tests.test_prefill import random_blocks
 
 EPS = 1e-6
-SHAPES = (128, 256), (256, 2048), (128, 3072)  # fewer, as many, and more super-blocks per row than 8 warps
+SHAPES = (128, 256), (256, 2048), (128, 3072)  # 1, 8 and 12 super-blocks per row
 
 
 def groups_of_32(x):
@@ -30,7 +31,7 @@ class OneTokenTest(unittest.TestCase):
                 vector, x = rng.standard_normal(columns).astype(np.float32), rng.standard_normal(rows).astype(np.float32) * 10
                 scale = rng.uniform(1, 3, rows).astype(np.float32)
                 on_gpu, scaled, squares = gpu.upload(x), gpu.empty(rows * 4), gpu.empty(rows // 32 * 4)
-                gpu.launch("mat_vec.cu", "mat_vec_add", rows // 32, 256, 1024, gpu.upload(to_strips(blocks)), gpu.upload(vector), on_gpu,
+                gpu.launch("mat_vec.cu", "mat_vec_add", *shape(rows), gpu.upload(to_strips(blocks)), gpu.upload(vector), on_gpu,
                            gpu.upload(scale), scaled, squares, columns)
                 want = x + restore(blocks).astype(np.float64) @ vector
                 self.close(gpu.download(on_gpu, rows), want)
@@ -49,9 +50,9 @@ class OneTokenTest(unittest.TestCase):
                 inputs = both, gpu.upload(x * scale), gpu.upload(groups_of_32(x))
                 normed, out = rms_norm(x, scale, EPS), gpu.empty(rows * 4)
                 g, u = restore(gate).astype(np.float64) @ normed, restore(up).astype(np.float64) @ normed
-                gpu.launch("mat_vec.cu", "norm_mat_vec", rows // 32, 256, 1024, *inputs, out, columns, EPS)
+                gpu.launch("mat_vec.cu", "norm_mat_vec", *shape(rows), *inputs, out, columns, EPS)
                 self.close(gpu.download(out, rows), g)
-                gpu.launch("mat_vec.cu", "norm_mat_vec_gated", rows // 32, 512, 2048, *inputs, out, rows, columns, EPS)
+                gpu.launch("mat_vec.cu", "norm_mat_vec_gated", *shape(rows, 2), *inputs, out, rows, columns, EPS)
                 self.close(gpu.download(out, rows), g / (1 + np.exp(-g)) * u)
 
     def test_attention_step(self):

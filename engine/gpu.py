@@ -83,13 +83,13 @@ class Gpu:
             ptx = compile_kernels(file)
             image = (ctypes.c_char * len(ptx)).from_buffer(ptx)
             self.modules[file] = check(self.cu.cuModuleLoadData, ctypes.addressof(image))
-        if name not in self.kernels:
+        if (file, name) not in self.kernels:
             kernel = check(self.cu.cuModuleGetFunction, self.modules[file], name.encode())
             # Without this a kernel may use only 48 KB of shared memory.
             limit = self.cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
             check(self.cu.cuFuncSetAttribute, kernel, limit, self.shared_limit)
-            self.kernels[name] = kernel
-        return self.kernels[name]
+            self.kernels[file, name] = kernel
+        return self.kernels[file, name]
 
     def prepare(self, file, name, blocks, threads, shared, *args):
         return Start(self.kernel(file, name), name, blocks, threads, shared, args)
