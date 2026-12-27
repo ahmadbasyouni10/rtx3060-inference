@@ -1,12 +1,17 @@
 """Many streams at once must give what each stream gives alone. Runs on an emulator, or on the card with REAL_GPU=1."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
+from bench.many import cpu_engine
 from engine.attention import CACHE_STRIP, Attention
 from engine.gpu_model import GpuModel
 from engine.many import Many
+from engine.four_bit import quantize, restore
 from engine.reference import softmax
 from tests.emulated_gpu import test_gpu
 from tests.test_attention import EPS, Case
@@ -118,6 +123,24 @@ class ManyTest(unittest.TestCase):
         gpu.launch("steps.cu", "choose", streams, 64, 64, gpu.upload(scores), tokens, history, 300, 0, 2.0, 7)
         seen = np.bincount(gpu.download(history, streams, np.int32), minlength=300)[:4] / streams
         self.assertLess(np.abs(seen - softmax(scores / 2)[:4]).max(), 0.03)
+
+
+class BenchTest(unittest.TestCase):
+    def test_cpu_engine_from_a_model_folder(self):
+        """bench/many.py compares with a CPU engine that has the GPU's weights, the shared first and last matrix included."""
+        tiny, index, data = TinyFile(), {}, b""
+        for name, table in tiny.index.items():
+            index[name] = dict(dtype="BF16", shape=table.shape, data_offsets=[len(data), len(data) + table.nbytes])
+            data += table.tobytes()
+        header = json.dumps(index).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "config.json").write_text(json.dumps(tiny.config | dict(tie_word_embeddings=True)))
+            Path(folder, "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + data)
+            cpu = cpu_engine(folder)
+        rounded = lambda name: restore(quantize(tiny.table(name)))
+        self.assertIs(cpu.output, cpu.embedding)
+        np.testing.assert_array_equal(cpu.output, rounded("model.embed_tokens.weight"))
+        np.testing.assert_array_equal(cpu.weights[1]["mlp.up_proj"], rounded("model.layers.1.mlp.up_proj.weight"))
 
 
 if __name__ == "__main__":
