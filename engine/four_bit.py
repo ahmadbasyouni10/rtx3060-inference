@@ -85,6 +85,27 @@ def restore(blocks):
     return (d * scale[..., None] * q - dmin * minimum[..., None]).reshape(blocks.shape[0], -1)
 
 
+# The kernels read 32 rows x 256 weights at a time, in the order its threads want them.
+STRIP = np.dtype([("q", "<u4", (8, 32, 4)), ("ls", "u1", (32, 8)), ("lm", "u1", (32, 8)), ("d", "<f4", 32), ("dmin", "<f4", 32)])
+
+
+def to_strips(blocks):
+    """[row][block] -> [strip of 32 rows][block]. The number of rows must be a multiple of 128."""
+    rows, columns = blocks.shape
+    if rows % 128:
+        raise ValueError("the number of rows must be a multiple of 128")
+    b = blocks.reshape(-1, 32, columns).transpose(0, 2, 1)
+    out = np.zeros(b.shape[:2], STRIP)
+    out["ls"], out["lm"] = unpack_scales(b["scales"])
+    out["d"], out["dmin"] = b["d"], b["dmin"]
+    words = np.ascontiguousarray(b["qs"]).view("<u4").reshape(*b.shape, 4, 2, 4)  # [strip][block][row][64 weights][half][word]
+    lanes = np.arange(32)
+    for group, tile, half, upper in np.ndindex(4, 2, 2, 2):
+        row = 16 * tile + 8 * upper + lanes // 4
+        out["q"][:, :, 2 * group + tile, lanes, 2 * half + upper] = words[:, :, row, group, half, lanes % 4]
+    return out
+
+
 class FourBitFile(ModelFile):
     """The same model with its layer tables squeezed to 4 bits and back, to see what the rounding does."""
 
