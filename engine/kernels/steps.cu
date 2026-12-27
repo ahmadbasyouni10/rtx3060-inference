@@ -20,7 +20,9 @@ __device__ __forceinline__ float embedded(const WeightStrip* table, int token, i
     const WeightStrip& w = table[(size_t)(token / ROWS_STRIP) * (hidden / K_SB) + i / K_SB];
     const uint4& words = w.half[at / 128].q[at % 128 / 64][row / 16][row % 8 * 4 + place % 16 / 4];
     const unsigned char pair = ((const unsigned char*)&words)[(place / 16 * 2 + row % 16 / 8) * 4 + place % 4];
-    return w.rest.d[row] * w.rest.ls[row][sub] * (sub % 2 ? pair >> 4 : pair & 15) - w.rest.dmin[row] * w.rest.lm[row][sub];
+    const RowScales s(w.rest.row[row]);
+    const int scale = (sub < 4 ? s.ls.x : s.ls.y) >> sub % 4 * 8 & 63, minimum = (sub < 4 ? s.lm.x : s.lm.y) >> sub % 4 * 8 & 63;
+    return s.d * scale * (sub % 2 ? pair >> 4 : pair & 15) - s.dmin * minimum;
 }
 
 // One block per token.
