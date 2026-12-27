@@ -3,7 +3,12 @@
 //   attention_many   many queries at once (reading a prompt), on the tensor cores in FP16
 //   attention_one    one query per head (writing a token), limited by memory like mat_vec
 //
-// Both walk over the past in steps of 16 positions and keep a running softmax. For each query:
+// and two more for many answers to one prompt ("streams", engine/many.py), built from the same parts:
+//
+//   attention_own      each stream over its own tokens, like attention_one
+//   attention_shared   all streams over the prompt they share, like attention_many
+//
+// All walk over the past in steps of 16 positions and keep a running softmax. For each query:
 //
 //   m   the largest score so far
 //   l   the sum of exp(score - m) so far
@@ -117,17 +122,24 @@ extern "C" __global__ void store_queries(const float* x, const float* scale, con
 
 // 16 warps x 32 threads x 128 registers is all the register memory of one SM, for both kernels.
 // One block: 16 query strips of one cache head, one per warp. All 16 look at the same 16 positions at the same time.
+// attention_shared may use smaller blocks.
 #define WARPS 16
 #define SLOTS 3  // one step in use, two on their way
+template <int warps>
 struct ManyShared {
-    QueryStrip queries[WARPS];
     CacheStrip past[SLOTS];
+    QueryStrip queries[warps];
 };
-static_assert(sizeof(ManyShared) == 90112, "update engine/attention.py");
+static_assert(sizeof(ManyShared<WARPS>) == 90112, "update engine/attention.py");
 
-__device__ __forceinline__ void fetch(ManyShared& s, const CacheStrip* cache, int step, int steps) {
-    static_assert(sizeof(CacheStrip) / sizeof(uint4) == WARPS * 32, "one copy per thread");
-    if (step < steps) copy_async((uint4*)&s.past[step % SLOTS] + threadIdx.x, (const uint4*)&cache[step] + threadIdx.x);
+template <int warps>
+__device__ __forceinline__ void fetch(ManyShared<warps>& s, const CacheStrip* cache, int step, int steps) {
+    if (step < steps)
+#pragma unroll
+        for (int i = 0; i < WARPS / warps; ++i) {
+            const int word = threadIdx.x + i * warps * 32;
+            copy_async((uint4*)&s.past[step % SLOTS] + word, (const uint4*)&cache[step] + word);
+        }
     copy_commit();
 }
 
@@ -136,7 +148,9 @@ struct RunningSoftmax {
     float o[HEAD / 8][4];  // [8 dimensions][the thread's part of a 16 x 8 tile]
 };
 
-// 16 queries x 16 positions. `newest` is the last position that the first query may see, the next query sees one more.
+// 16 queries x 16 positions. `newest` is the last position that the first query may see. When the queries are the tokens
+// of one text, the next query sees one more. Queries of different streams all see the same.
+template <bool one_text>
 __device__ __forceinline__ void attend(RunningSoftmax& r, const QueryStrip& q, const CacheStrip& past, int first, int newest, int lane) {
     float s[2][4] = {};  // [positions 0-7 or 8-15][part of a 16 x 8 tile]
 #pragma unroll
@@ -151,7 +165,7 @@ __device__ __forceinline__ void attend(RunningSoftmax& r, const QueryStrip& q, c
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int position = first + 8 * half_ + lane % 4 * 2 + i % 2, row = lane / 4 + i / 2 * 8;
-            s[half_][i] = position <= newest + row ? s[half_][i] * SCALE : NOTHING;  // no looking into the future
+            s[half_][i] = position <= newest + (one_text ? row : 0) ? s[half_][i] * SCALE : NOTHING;  // no looking into the future
             best[i / 2] = fmaxf(best[i / 2], s[half_][i]);
         }
 
@@ -184,13 +198,15 @@ __device__ __forceinline__ void attend(RunningSoftmax& r, const QueryStrip& q, c
     }
 }
 
-// out is [token][head][128] in float32. `start` is the position of the first query.
-extern "C" __global__ __maxnreg__(128) void attention_many(const QueryStrip* queries, const CacheStrip* cache, float* out,
-                                                          int count, int kv_heads, int share, int strips, int start) {
-    ManyShared& shared = *(ManyShared*)shared_memory;
+// out is [token][head][128] in float32. For one text, `start` is the position of the first query. For streams it is the
+// length of the shared prompt, and the running softmax continues from what attention_own left in `out` and `state`.
+template <int WARPS_, bool one_text>
+__device__ __forceinline__ void many_queries(const QueryStrip* queries, const CacheStrip* cache, float* out, const float2* state,
+                                             int count, int kv_heads, int share, int strips, int start) {
+    ManyShared<WARPS_>& shared = *(ManyShared<WARPS_>*)shared_memory;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int groups = (count + STRIP - 1) / STRIP, per_head = groups * share, blocks = (per_head + WARPS - 1) / WARPS;
-    const int kv_head = blockIdx.x / blocks, first_strip = blockIdx.x % blocks * WARPS, mine = first_strip + warp;
+    const int groups = (count + STRIP - 1) / STRIP, per_head = groups * share, blocks = (per_head + WARPS_ - 1) / WARPS_;
+    const int kv_head = blockIdx.x / blocks, first_strip = blockIdx.x % blocks * WARPS_, mine = first_strip + warp;
     const bool busy = mine < per_head;
     const int token = mine / share * STRIP, head = kv_head * share + mine % share;
     queries += (size_t)kv_head * per_head + first_strip;
@@ -200,18 +216,31 @@ extern "C" __global__ __maxnreg__(128) void attention_many(const QueryStrip* que
         if (first_strip + i / 256 < per_head) copy_async((uint4*)shared.queries + i, (const uint4*)queries + i);
     copy_commit();
 
-    const int last_token = min(count, (min(first_strip + WARPS, per_head) - 1) / share * STRIP + STRIP) - 1;
-    const int steps = (start + last_token) / STRIP + 1;
+    const int last_token = min(count, (min(first_strip + WARPS_, per_head) - 1) / share * STRIP + STRIP) - 1;
+    const int steps = (one_text ? start + last_token : start - 1) / STRIP + 1;
     fetch(shared, cache, 0, steps);
     fetch(shared, cache, 1, steps);
 
+    // Where the thread's part of the result lives: o[j][i] is number 8 * j + lane % 4 * 2 + i % 2 of row lane / 4 + i / 2 * 8.
+    const auto place = [&](int j, int i) { return ((size_t)(token + lane / 4 + i / 2 * 8) * kv_heads * share + head) * HEAD + 8 * j + lane % 4 * 2 + i % 2; };
+
     RunningSoftmax r = {{NOTHING, NOTHING}};
+    if (!one_text && busy)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = token + lane / 4 + i / 2 * 8;
+            if (row >= count) continue;
+            const float2 before = state[(size_t)row * kv_heads * share + head];
+            r.m[i / 2] = before.x, r.l[i / 2] = before.y;
+#pragma unroll
+            for (int j = 0; j < HEAD / 8; ++j) r.o[j][i] = out[place(j, i)];
+        }
     for (int step = 0; step < steps; ++step) {
         copy_wait<1>();
         __syncthreads();  // this step has landed for everybody, and nobody still reads the slot of the previous one
         fetch(shared, cache, step + 2, steps);
-        if (busy && step * STRIP < start + token + STRIP)
-            attend(r, shared.queries[warp], shared.past[step % SLOTS], step * STRIP, start + token, lane);
+        if (busy && (!one_text || step * STRIP < start + token + STRIP))
+            attend<one_text>(r, shared.queries[warp], shared.past[step % SLOTS], step * STRIP, one_text ? start + token : start - 1, lane);
     }
 
     if (!busy) return;
@@ -220,33 +249,55 @@ extern "C" __global__ __maxnreg__(128) void attention_many(const QueryStrip* que
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int row = token + lane / 4 + i / 2 * 8;
-            if (row < count) out[((size_t)row * kv_heads * share + head) * HEAD + 8 * j + lane % 4 * 2 + i % 2] = r.o[j][i] / r.l[i / 2];
+            if (row < count) out[place(j, i)] = r.o[j][i] / r.l[i / 2];
         }
+}
+
+extern "C" __global__ __maxnreg__(128) void attention_many(const QueryStrip* queries, const CacheStrip* cache, float* out,
+                                                          int count, int kv_heads, int share, int strips, int start) {
+    many_queries<WARPS, true>(queries, cache, out, nullptr, count, kv_heads, share, strips, start);
+}
+
+// Every step multiplies the same 16 positions by all queries of the block, so the prompt is read once per block and not
+// once per stream. `count` is the number of streams. Blocks of the same cache head are launched next to each other.
+extern "C" __global__ __maxnreg__(128) void attention_shared(const QueryStrip* queries, const CacheStrip* prompt, float* out, const float2* state,
+                                                            int count, int kv_heads, int share, int strips, int prompt_length) {
+    if (blockDim.x == 128) many_queries<4, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
+    if (blockDim.x == 256) many_queries<8, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
+    if (blockDim.x == 512) many_queries<16, false>(queries, prompt, out, state, count, kv_heads, share, strips, prompt_length);
 }
 
 // ------------------------------------------------------------------------------------------------ one query
 
-// One block per cache head. Warp i takes every 16th strip of 16 positions, starting at i, and keeps its own running
-// softmax for each query head. At the end the 16 partial results are combined by the same rescaling rule.
+// One block per cache head. With 16 warps, warp i takes every 16th strip of 16 positions, starting at i, and keeps its own
+// running softmax for each query head. At the end the partial results are combined by the same rescaling rule.
+template <int warps>
 struct OneShared {
     float4 q[4][8][4];           // [query head][16 dimensions][lane % 4]
-    float m[4][WARPS], l[4][WARPS];
-    float o[4][WARPS][HEAD];
+    float m[4][warps], l[4][warps];
+    float o[4][warps][HEAD];
 };
-static_assert(sizeof(OneShared) == 35328, "update engine/attention.py");
+static_assert(sizeof(OneShared<WARPS>) == 35328 && sizeof(OneShared<4>) == 10368, "update engine/attention.py");
+
+// A run of positions in the cache: `visible` of them, starting at a strip.
+struct Past {
+    const CacheStrip* strips;
+    int visible;
+    __device__ __forceinline__ int steps() const { return (visible + STRIP - 1) / STRIP; }
+};
 
 __device__ __forceinline__ float2 halves(u32 v) { return make_float2(from_half(v & 0xFFFF), from_half(v >> 16)); }
 
-template <int share>
-__device__ __forceinline__ void one_query(const QueryStrip* queries, const CacheStrip* cache, float* out, int strips, int start) {
-    OneShared& shared = *(OneShared*)shared_memory;
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, column = lane % 4, visible = start + 1;
-    queries += (size_t)blockIdx.x * share;
-    cache += (size_t)blockIdx.x * strips;
-    if (threadIdx.x < share * 32) {  // the query is row 0 of its strip: lanes 0 to 3, words x and z
+// The query is one row of its strip, and out is [query head][128]. The past is `first` and then `second`, which may be empty.
+// With `state` the division is left to attention_shared: state gets m and l, out gets o.
+template <int share, int warps>
+__device__ __forceinline__ void one_query(const QueryStrip* queries, int row, Past first, Past second, float* out, float2* state) {
+    OneShared<warps>& shared = *(OneShared<warps>*)shared_memory;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, column = lane % 4;
+    if (threadIdx.x < share * 32) {  // row 0 is in lanes 0 to 3, words x and z
         const int h = threadIdx.x / 32, g = lane / 4;
-        const uint4 q = queries[h].q[g][column];
-        const float2 low = halves(q.x), high = halves(q.z);
+        const uint4 q = queries[h].q[g][row % 8 * 4 + column];
+        const float2 low = halves(row < 8 ? q.x : q.y), high = halves(row < 8 ? q.z : q.w);
         shared.q[h][g][column] = make_float4(low.x, low.y, high.x, high.y);
     }
     __syncthreads();
@@ -255,8 +306,11 @@ __device__ __forceinline__ void one_query(const QueryStrip* queries, const Cache
 #pragma unroll
     for (int h = 0; h < share; ++h) m[h] = NOTHING;
 
-    for (int step = warp; step * STRIP < visible; step += WARPS) {
-        const CacheStrip& past = cache[step];
+    const int first_steps = first.steps(), steps = first_steps + second.steps();
+    for (int step = warp; step < steps; step += warps) {
+        const Past& run = step < first_steps ? first : second;
+        const int at = step < first_steps ? step : step - first_steps;
+        const CacheStrip& past = run.strips[at];
         uint4 k[8], v[8];
 #pragma unroll
         for (int g = 0; g < 8; ++g) k[g] = past.k[g][lane], v[g] = past.v[g][lane];
@@ -278,7 +332,7 @@ __device__ __forceinline__ void one_query(const QueryStrip* queries, const Cache
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const float all = sum_over(s[h][i], 4);
-                s[h][i] = step * STRIP + 8 * i + lane / 4 < visible ? all * SCALE : NOTHING;
+                s[h][i] = at * STRIP + 8 * i + lane / 4 < run.visible ? all * SCALE : NOTHING;
             }
             const float best = fmaxf(m[h], max_over(fmaxf(s[h][0], s[h][1]), 32)), shrink = expf(m[h] - best);
             m[h] = best;
@@ -310,19 +364,40 @@ __device__ __forceinline__ void one_query(const QueryStrip* queries, const Cache
         }
     }
     __syncthreads();
-    if (threadIdx.x >= share * HEAD) return;
-    const int h = threadIdx.x / HEAD, d = threadIdx.x % HEAD;
-    float best = NOTHING, sum = 0, total = 0;
-    for (int w = 0; w < WARPS; ++w) best = fmaxf(best, shared.m[h][w]);
-    for (int w = 0; w < WARPS; ++w) {
-        const float shrink = expf(shared.m[h][w] - best);
-        sum += shrink * shared.l[h][w], total += shrink * shared.o[h][w][d];
+    for (int i = threadIdx.x; i < share * HEAD; i += blockDim.x) {
+        const int h = i / HEAD, d = i % HEAD;
+        float best = NOTHING, sum = 0, total = 0;
+        for (int w = 0; w < warps; ++w) best = fmaxf(best, shared.m[h][w]);
+        for (int w = 0; w < warps; ++w) {
+            const float shrink = expf(shared.m[h][w] - best);
+            sum += shrink * shared.l[h][w], total += shrink * shared.o[h][w][d];
+        }
+        out[i] = state ? total : total / sum;
+        if (state && d == 0) state[h] = make_float2(best, sum);
     }
-    out[((size_t)blockIdx.x * share + h) * HEAD + d] = total / sum;
 }
 
 extern "C" __global__ __maxnreg__(128) void attention_one(const QueryStrip* queries, const CacheStrip* cache, float* out, int share, int strips, int start) {
-    if (share == 1) one_query<1>(queries, cache, out, strips, start);
-    if (share == 2) one_query<2>(queries, cache, out, strips, start);
-    if (share == 4) one_query<4>(queries, cache, out, strips, start);
+    queries += (size_t)blockIdx.x * share, out += (size_t)blockIdx.x * share * HEAD;
+    const Past past = {cache + (size_t)blockIdx.x * strips, start + 1}, none = {nullptr, 0};
+    if (share == 1) one_query<1, WARPS>(queries, 0, past, none, out, nullptr);
+    if (share == 2) one_query<2, WARPS>(queries, 0, past, none, out, nullptr);
+    if (share == 4) one_query<4, WARPS>(queries, 0, past, none, out, nullptr);
+}
+
+// One block of 4 warps per stream and cache head. `own` is [stream][cache head][own_strips]. With finish = 0, this covers the
+// stream's own tokens and attention_shared does the prompt. With finish = 1, every stream also reads the prompt itself: the
+// baseline that attention_shared has to beat.
+extern "C" __global__ __maxnreg__(128) void attention_own(const QueryStrip* queries, const CacheStrip* prompt, const CacheStrip* own, float* out,
+                                                         float2* state, int streams, int kv_heads, int share, int strips, int prompt_length,
+                                                         int own_strips, int own_length, int finish) {
+    const int stream = blockIdx.x / kv_heads, head = blockIdx.x % kv_heads, groups = (streams + STRIP - 1) / STRIP;
+    queries += (size_t)(head * groups + stream / STRIP) * share;
+    out += (size_t)blockIdx.x * share * HEAD;
+    state = finish ? nullptr : state + (size_t)blockIdx.x * share;
+    const Past first = {prompt + (size_t)head * strips, finish ? prompt_length : 0};
+    const Past second = {own + (size_t)blockIdx.x * own_strips, own_length};
+    if (share == 1) one_query<1, 4>(queries, stream % STRIP, first, second, out, state);
+    if (share == 2) one_query<2, 4>(queries, stream % STRIP, first, second, out, state);
+    if (share == 4) one_query<4, 4>(queries, stream % STRIP, first, second, out, state);
 }

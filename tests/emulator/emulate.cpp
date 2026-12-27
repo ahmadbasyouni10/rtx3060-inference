@@ -193,6 +193,7 @@ extern "C" int emulate(const char* name, int blocks, int threads, int shared, vo
     KERNEL(mat_vec) KERNEL(embed) KERNEL(rms_norm)
     KERNEL(apply_gate) KERNEL(add)
     KERNEL(store_queries) KERNEL(store_keys) KERNEL(store_values)
-    KERNEL(attention_many) KERNEL(attention_one)
+    KERNEL(attention_many) KERNEL(attention_one) KERNEL(attention_own) KERNEL(attention_shared)
+    KERNEL(repeat_turn) KERNEL(choose)
     return 1;
 }

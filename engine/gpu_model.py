@@ -106,6 +106,16 @@ class GpuModel:
         self.set_input(b["gate"], count, self.wide)
         self.multiply(w["mlp.down_proj"], b["out"], count, self.hidden, self.wide)
 
+    def run_layers(self, tokens, count):
+        """From token numbers on the GPU to the last layer's vectors, in the buffer x."""
+        b = self.buffer
+        self.step("embed", count, self.embedding, tokens, b["x"], self.hidden)
+        for layer, w in enumerate(self.weights):
+            for scale, part in ("input_layernorm", self.attention), ("post_attention_layernorm", self.feed_forward):
+                self.norm(b["x"], w[scale], b["normed"], count)
+                part(layer, count)
+                self.step("add", ceil(count * self.hidden, 256), b["x"], b["out"], count * self.hidden)
+
     def forward(self, tokens):
         """Read tokens and return one score per vocabulary entry for what comes next."""
         if self.position + len(tokens) > self.context:
@@ -115,12 +125,7 @@ class GpuModel:
             chunk = np.array(tokens[first : first + CHUNK], np.int32)
             count = len(chunk)
             self.gpu.write(self.tokens, chunk)
-            self.step("embed", count, self.embedding, self.tokens, b["x"], self.hidden)
-            for layer, w in enumerate(self.weights):
-                for scale, part in ("input_layernorm", self.attention), ("post_attention_layernorm", self.feed_forward):
-                    self.norm(b["x"], w[scale], b["normed"], count)
-                    part(layer, count)
-                    self.step("add", ceil(count * self.hidden, 256), b["x"], b["out"], count * self.hidden)
+            self.run_layers(self.tokens, count)
             self.position += count
         self.norm(b["x"] + (count - 1) * self.hidden * 4, self.final_norm, b["normed"], 1)
         mat_vec(self.gpu, self.output, b["normed"], self.scores, self.vocabulary, self.hidden)

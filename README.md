@@ -16,6 +16,7 @@ python generate.py "What is a GPU?" --gpu
 python measure.py                       # GPU answers against the CPU, then speed
 python -m bench.mat_vec                 # check and time the token-writing kernel
 python -m bench.attention               # check and time attention
+python -m bench.many                    # 128 answers at once
 ```
 
 ## How a question becomes an answer
@@ -48,3 +49,4 @@ Each one is a pull request with its own readme.
 | 7 | [The token-writing kernel: matrix x vector](docs/7-mat-vec.md) | done |
 | 8 | [Flash Attention for the 3060](docs/8-flash-attention.md) | done |
 | 9 | [Qwen3 8B, and a fair race with llama.cpp](docs/9-race.md) | done |
+| 10 | [Many answers from one prompt](docs/10-many-answers.md) | done |

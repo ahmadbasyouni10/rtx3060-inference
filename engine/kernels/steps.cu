@@ -1,5 +1,5 @@
 // The small steps between the big multiplies: embedding, norms and the MLP's gate.
-// All of these are written the straightforward way. x is [token][hidden].
+// All of these are written the straightforward way. x is [token][hidden]. The last two are for many answers at once (many.py).
 
 #include "common.h"
 
@@ -46,4 +46,47 @@ extern "C" __global__ void apply_gate(float* gate, const float* up, int size) {
 extern "C" __global__ void add(float* x, const float* y, int size) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < size) x[i] += y[i];
+}
+
+// Streams are all at the same position, and store_queries wants a row of 64 angles for each.
+extern "C" __global__ void repeat_turn(const float2* turns, float2* out) {
+    if (threadIdx.x < 64) out[blockIdx.x * 64 + threadIdx.x] = turns[threadIdx.x];
+}
+
+__device__ __forceinline__ u32 scramble(u32 x) {  // the finaliser of MurmurHash3
+    x = (x ^ x >> 16) * 0x85EBCA6Bu;
+    x = (x ^ x >> 13) * 0xC2B2AE35u;
+    return x ^ x >> 16;
+}
+
+// Draw one token per stream from softmax(scores / temperature), or take the best one at temperature 0.
+// Adding Gumbel noise, -log(-log(u)) with u uniform, to every score and taking the largest is an exact draw. Nothing has to
+// be sorted or summed. One block per stream. `stride` is 0 for the first token, when all streams share one row of scores.
+struct Best { float score; int token; };
+__device__ __forceinline__ void keep_better(Best& a, Best b) { if (b.score > a.score || (b.score == a.score && b.token < a.token)) a = b; }
+
+extern "C" __global__ void choose(const float* scores, int* tokens, int* history, int vocabulary, int stride, float temperature, int seed) {
+    Best* shared = (Best*)shared_memory;
+    const int stream = blockIdx.x;
+    const u32 noise = scramble((u32)seed * 0x9E3779B9u + stream);
+    scores += (size_t)stream * stride;
+    Best best = {-3.4e38f, 0};
+    for (int i = threadIdx.x; i < vocabulary; i += blockDim.x) {
+        float v = scores[i];
+        if (temperature > 0) {
+            const float u = ((float)(scramble(noise ^ scramble(i + 1)) >> 9) + 0.5f) * 1.1920928955078125e-7f;  // 2^-23
+            v = v / temperature - logf(-logf(u));
+        }
+        keep_better(best, {v, i});
+    }
+    for (int step = 16; step; step /= 2) {
+        const int other = (threadIdx.x % 32) ^ step;
+        const float score = shuffle(best.score, other);
+        keep_better(best, {score, shuffle(best.token, other)});
+    }
+    if (threadIdx.x % 32 == 0) shared[threadIdx.x / 32] = best;
+    __syncthreads();
+    if (threadIdx.x) return;
+    for (int w = 1; w < blockDim.x / 32; ++w) keep_better(best, shared[w]);
+    tokens[stream] = history[stream] = best.token;
 }
