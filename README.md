@@ -2,6 +2,19 @@
 
 A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It runs Qwen3 on the CPU or the GPU.
 
+| Tokens per second | This engine | llama.cpp | |
+| --- | --- | --- | --- |
+| Qwen3 8B, read 512 | **2,820** | 2,279 | 24% faster |
+| Qwen3 8B, read 2,048 | **2,628** | 2,204 | 19% faster |
+| Qwen3 8B, write 128 | **71.1** | 69.6 | 2% faster |
+| Qwen3 0.6B, read 512 | **21,594** | 17,922 | 20% faster |
+| Qwen3 0.6B, read 2,048 | **17,997** | 17,116 | 5% faster |
+| Qwen3 0.6B, write 128 | **510** | 407 | 25% faster |
+
+One RTX 3060 12 GB, the same Q4_K weights in both engines, one user, average of two runs each, taken in turns, with 0% other load on the GPU before and after every run. This engine ran in WSL, llama.cpp b12973 on Windows with its Flash Attention on (`llama-bench -ngl 99 -fa 1 -p 512,2048 -n 128`). I have not measured how much the two systems differ.
+
+More in [piece 16](docs/16-fuller-rounds.md). Reading is taking in a prompt, writing is producing new tokens one by one.
+
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
@@ -55,3 +68,4 @@ Each one is a pull request with its own readme.
 | 13 | [No small kernels between the big ones](docs/13-no-small-kernels.md) | done |
 | 14 | [Every byte counts: a tighter weight layout](docs/14-tight-weights.md) | done |
 | 15 | [Smaller blocks for the token-writing kernel](docs/15-smaller-blocks.md) | done, no clear gain |
+| 16 | [Read prompts in fuller rounds](docs/16-fuller-rounds.md) | done |
