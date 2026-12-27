@@ -134,10 +134,11 @@ class GpuModel:
         for first in range(0, len(tokens), CHUNK):
             chunk = np.array(tokens[first : first + CHUNK], np.int32)
             count = len(chunk)
-            self.gpu.write(self.tokens, chunk)
             if count == 1:
-                self.one_token.run(self.position)
+                self.gpu.write(self.tokens, np.array([chunk[0], self.position], np.int32))
+                self.one_token.run()
             else:
+                self.gpu.write(self.tokens, chunk)
                 self.run_layers(self.tokens, count)
             self.position += count
         if count > 1:

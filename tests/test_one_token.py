@@ -45,21 +45,35 @@ class OneTokenTest(unittest.TestCase):
                     flash = Attention(gpu, heads, kv_heads, 256)
                     x = gpu.upload(rng.standard_normal((heads + 2 * kv_heads, 128)).astype(np.float32))
                     q_scale, k_scale = (gpu.upload(s) for s in rng.uniform(1, 3, (2, 128)).astype(np.float32))
-                    turns = gpu.upload(rng.standard_normal((64, 2)).astype(np.float32))
+                    turns = gpu.upload(rng.standard_normal((17, 64, 2)).astype(np.float32))
+                    now = gpu.upload(np.array([5, position], np.int32))
                     results = []
                     for together in True, False:
                         queries = gpu.upload(np.zeros(flash.query_bytes(1), np.uint8))
                         cache = gpu.upload(np.zeros(flash.cache_bytes, np.uint8))
                         if together:
                             gpu.launch("attention.cu", "store_one", -(-(heads + 2 * kv_heads) // 8), 256, 0, x, q_scale, k_scale, turns,
-                                       queries, cache, heads, kv_heads, flash.strips, position, EPS)
+                                       queries, cache, now, heads, kv_heads, flash.strips, EPS)
                         else:
                             k = x + heads * 512
-                            flash.store(x, k, k + kv_heads * 512, q_scale, k_scale, turns, queries, cache, 1, position, EPS)
+                            flash.store(x, k, k + kv_heads * 512, q_scale, k_scale, turns + position * 512, queries, cache, 1, position, EPS)
                         results.append((gpu.download(queries, flash.query_bytes(1), np.uint8), gpu.download(cache, flash.cache_bytes, np.uint8)))
                     for one, three in zip(*results):
                         self.assertTrue(three.any())
                         np.testing.assert_array_equal(one, three)
+
+    def test_attention_now(self):
+        """The position can come as an argument or from memory."""
+        gpu, rng = test_gpu(), np.random.default_rng(1)
+        flash = Attention(gpu, 16, 8, 64)
+        half = lambda size: gpu.upload(rng.standard_normal(size // 2).astype(np.float16))
+        queries, cache = half(flash.query_bytes(1)), half(flash.cache_bytes)
+        for position in 0, 21, 63:
+            one, now = gpu.empty(8192), gpu.empty(8192)
+            flash.run(queries, cache, one, 1, position)
+            at = gpu.upload(np.array([5, position], np.int32))
+            gpu.launch("attention.cu", "attention_now", 8, 512, 35328, queries, cache, at, now, flash.share, flash.strips)
+            np.testing.assert_array_equal(gpu.download(one, 2048), gpu.download(now, 2048))
 
 
 if __name__ == "__main__":

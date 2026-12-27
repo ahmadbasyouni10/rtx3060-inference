@@ -16,7 +16,7 @@ def main():
 
     gpu.time(lambda: gpu.start(ready))  # warms the card up
 
-    def measure(start):
+    def measure(start, count=count):
         best = []
         for _ in range(30):
             begin = time.perf_counter()
@@ -32,6 +32,10 @@ def main():
     for name, start in ("arguments packed each time", lambda: gpu.launch(*what)), ("prepared once", lambda: gpu.start(ready)):
         queued, done = measure(start)
         print(f"  {name:28}{queued:12.2f}{done:17.2f}")
+    for name, kernels in (f"a graph of {count}", count), ("a graph of 227", 227):
+        recording = gpu.record([ready] * kernels)
+        queued, done = measure(lambda: gpu.play(recording), 1)
+        print(f"  {name:28}{queued / kernels:12.2f}{done / kernels:17.2f}")
     alone = []
     for _ in range(300):
         begin = time.perf_counter()

@@ -120,8 +120,10 @@ extern "C" __global__ void store_queries(const float* x, const float* scale, con
 }
 
 // All three for a single token. x holds the token's queries, then its keys, then its values, [head][128] each.
+// `now` is the token's number and its position. The position comes from memory so that the arguments never change.
 extern "C" __global__ void store_one(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
-                                     CacheStrip* cache, int heads, int kv_heads, int strips, int position, float eps) {
+                                     CacheStrip* cache, const int* now, int heads, int kv_heads, int strips, float eps) {
+    const int position = now[1];
     const int item = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, head = item < heads ? item : (item - heads) % kv_heads;
     if (item >= heads + 2 * kv_heads) return;
     x += (size_t)item * HEAD;
@@ -130,7 +132,7 @@ extern "C" __global__ void store_one(const float* x, const float* q_scale, const
         for (int d = threadIdx.x % 32; d < HEAD; d += 32) *value_place(to, position, d) = to_half(x[d]);
         return;
     }
-    const Rotated r(Item{0, head, x}, item < heads ? q_scale : k_scale, turns, eps);
+    const Rotated r(Item{0, head, x}, item < heads ? q_scale : k_scale, turns + position * (HEAD / 2), eps);
     for (int j = 0; j < 4; ++j) {
         const int d = r.i + j % 2 + j / 2 * 64;
         const half v = to_half(j < 2 ? r.a[j] : r.b[j - 2]);
@@ -398,12 +400,21 @@ __device__ __forceinline__ void one_query(const QueryStrip* queries, int row, Pa
     }
 }
 
-extern "C" __global__ __maxnreg__(128) void attention_one(const QueryStrip* queries, const CacheStrip* cache, float* out, int share, int strips, int start) {
+__device__ __forceinline__ void one_token(const QueryStrip* queries, const CacheStrip* cache, float* out, int share, int strips, int start) {
     queries += (size_t)blockIdx.x * share, out += (size_t)blockIdx.x * share * HEAD;
     const Past past = {cache + (size_t)blockIdx.x * strips, start + 1}, none = {nullptr, 0};
     if (share == 1) one_query<1, WARPS>(queries, 0, past, none, out, nullptr);
     if (share == 2) one_query<2, WARPS>(queries, 0, past, none, out, nullptr);
     if (share == 4) one_query<4, WARPS>(queries, 0, past, none, out, nullptr);
+}
+
+extern "C" __global__ __maxnreg__(128) void attention_one(const QueryStrip* queries, const CacheStrip* cache, float* out, int share, int strips, int start) {
+    one_token(queries, cache, out, share, strips, start);
+}
+
+// The same, with the position from memory, like store_one.
+extern "C" __global__ __maxnreg__(128) void attention_now(const QueryStrip* queries, const CacheStrip* cache, const int* now, float* out, int share, int strips) {
+    one_token(queries, cache, out, share, strips, now[1]);
 }
 
 // One block of 4 warps per stream and cache head. `own` is [stream][cache head][own_strips]. With finish = 0, this covers the

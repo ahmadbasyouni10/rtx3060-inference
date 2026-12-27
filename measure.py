@@ -67,7 +67,7 @@ def speed(gpu, tokens):
 
 def parts(gpu, tokens):
     """Waits after every kernel. That adds overhead, so read these as shares and not as the real total."""
-    start, spent = gpu.gpu.start, collections.Counter()
+    start, play, spent = gpu.gpu.start, gpu.gpu.play, collections.Counter()
 
     def timed(kernel):
         begin = time.perf_counter()
@@ -80,9 +80,9 @@ def parts(gpu, tokens):
         if before:
             gpu.forward(tokens[:before])
         spent.clear()
-        gpu.gpu.start = timed
+        gpu.gpu.start, gpu.gpu.play = timed, lambda recording: [timed(kernel) for kernel in recording.starts]
         gpu.forward(tokens[before : before + now])
-        gpu.gpu.start = start
+        gpu.gpu.start, gpu.gpu.play = start, play
         print(f"\n  {title}: {sum(spent.values()) * 1e3:.1f} ms with a wait after every kernel")
         for name, time_spent in spent.most_common():
             print(f"    {name:18}{time_spent * 1e3:8.2f} ms")
