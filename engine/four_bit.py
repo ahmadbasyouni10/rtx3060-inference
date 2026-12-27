@@ -65,7 +65,9 @@ def quantize(table):
     q = q.reshape(*w.shape[:2], 4, 2, 32)  # two weights share a byte: 0-31 in the low half, 32-63 in the high half
     blocks["qs"] = (q[..., 0, :] | q[..., 1, :] << 4).reshape(*w.shape[:2], 128)
     s, m = scale.astype(np.uint8), minimum.astype(np.uint8)  # sixteen 6-bit numbers share 12 bytes
-    blocks["scales"] = np.concatenate([s[..., :4] | s[..., 4:] >> 4 << 6, m[..., :4] | m[..., 4:] >> 4 << 6, s[..., 4:] & 15 | (m[..., 4:] & 15) << 4], -1)
+    blocks["scales"][..., 0:4] = s[..., :4] | s[..., 4:] >> 4 << 6  # scales 0-3, and the top 2 bits of scales 4-7
+    blocks["scales"][..., 4:8] = m[..., :4] | m[..., 4:] >> 4 << 6  # the same for the minimums
+    blocks["scales"][..., 8:12] = s[..., 4:] & 15 | (m[..., 4:] & 15) << 4  # the low 4 bits of both, for 4-7
     return blocks
 
 
