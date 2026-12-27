@@ -17,18 +17,16 @@ __device__ __forceinline__ float dot4(u32 q, float4 x) {
     return byte_to_float(q, 0) * x.x + byte_to_float(q, 1) * x.y + byte_to_float(q, 2) * x.z + byte_to_float(q, 3) * x.w;
 }
 
-extern "C" __global__ void mat_vec(const WeightStrip* weights, const float* x, float* y, int K) {
-    float* partial = (float*)shared_memory;  // [warp][row]
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, groups = K / K_SB;
-    weights += (size_t)blockIdx.x * groups;
-
+// What one warp adds to its strip: partial[warp][row] for 32 rows. `warp` is 0 to 7.
+__device__ __forceinline__ void multiply_part(const WeightStrip* weights, const float* x, float* partial, int K, int warp) {
+    const int lane = threadIdx.x % 32;
     // The strip layout gives each thread 4 rows, and 8 of every 32 weights in them: positions `first` to `first + 3`, and
     // the same 16 further on. The 4 threads with the same lane / 4 share the rows and cover all 32 positions.
     const int first = lane % 4 * 4;
     const int rows[4] = {lane / 4, lane / 4 + 8, lane / 4 + 16, lane / 4 + 24};
     float sum[4] = {};
 
-    for (int sb = warp; sb < groups; sb += WARPS) {
+    for (int sb = warp; sb < K / K_SB; sb += WARPS) {
         const WeightStrip& w = weights[sb];
         uint4 q[4][2];  // [64 weights][rows 0-15 or 16-31]
         float d[4], dmin[4];
@@ -67,10 +65,31 @@ extern "C" __global__ void mat_vec(const WeightStrip* weights, const float* x, f
         const float all = sum_over(sum[r], 4);
         if (lane % 4 == 0) partial[warp * 32 + rows[r]] = all;
     }
+}
+
+// The 8 parts of one row, added up.
+__device__ __forceinline__ float total(const float* partial, int row) {
+    float sum = 0;
+    for (int i = 0; i < WARPS; ++i) sum += partial[i * 32 + row];
+    return sum;
+}
+
+extern "C" __global__ void mat_vec(const WeightStrip* weights, const float* x, float* y, int K) {
+    float* partial = (float*)shared_memory;  // [warp][row]
+    multiply_part(weights + (size_t)blockIdx.x * (K / K_SB), x, partial, K, threadIdx.x / 32);
     __syncthreads();
-    if (warp == 0) {
-        float total = 0;
-        for (int i = 0; i < WARPS; ++i) total += partial[i * 32 + lane];
-        y[blockIdx.x * ROWS_STRIP + lane] = total;
-    }
+    if (threadIdx.x < 32) y[blockIdx.x * ROWS_STRIP + threadIdx.x] = total(partial, threadIdx.x);
+}
+
+// Both halves of the MLP in one go: y = silu(gate * x) * (up * x). The two matrices follow each other in memory, `rows` rows
+// each. Warps 0-7 of a block compute a strip of `gate`, warps 8-15 the same strip of `up`.
+extern "C" __global__ void mat_vec_gated(const WeightStrip* weights, const float* x, float* y, int rows, int K) {
+    float* partial = (float*)shared_memory;  // [gate or up][warp][row]
+    const int warp = threadIdx.x / 32, part = warp / WARPS;
+    const int strip = blockIdx.x + part * (rows / ROWS_STRIP);
+    multiply_part(weights + (size_t)strip * (K / K_SB), x, partial + part * WARPS * 32, K, warp % WARPS);
+    __syncthreads();
+    if (threadIdx.x >= 32) return;
+    const float gate = total(partial, threadIdx.x), up = total(partial + WARPS * 32, threadIdx.x);
+    y[blockIdx.x * ROWS_STRIP + threadIdx.x] = gate / (1.0f + expf(-gate)) * up;
 }

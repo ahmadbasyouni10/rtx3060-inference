@@ -37,6 +37,17 @@ extern "C" __global__ void rms_norm(const float* x, const float* scale, float* o
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] = x[i] * inv * scale[i];
 }
 
+// Writing one token does `add` and the next `rms_norm` in one go: x = x + y, then out = norm(x) * scale. One block.
+extern "C" __global__ void add_norm(float* x, const float* y, const float* scale, float* out, int hidden, float eps) {
+    float squares = 0;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        x[i] += y[i];
+        squares += x[i] * x[i];
+    }
+    const float inv = 1.0f / sqrtf(block_sum(squares, (float*)shared_memory) / hidden + eps);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] = x[i] * inv * scale[i];
+}
+
 // The MLP's activation: gate = silu(gate) * up.
 extern "C" __global__ void apply_gate(float* gate, const float* up, int size) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

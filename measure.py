@@ -67,22 +67,22 @@ def speed(gpu, tokens):
 
 def parts(gpu, tokens):
     """Waits after every kernel. That adds overhead, so read these as shares and not as the real total."""
-    launch, spent = gpu.gpu.launch, collections.Counter()
+    start, spent = gpu.gpu.start, collections.Counter()
 
-    def timed(file, name, *args):
-        start = time.perf_counter()
-        launch(file, name, *args)
+    def timed(kernel):
+        begin = time.perf_counter()
+        start(kernel)
         check(gpu.gpu.cu.cuCtxSynchronize)
-        spent[name] += time.perf_counter() - start
+        spent[kernel.name] += time.perf_counter() - begin
 
     for title, before, now in ("reading 512 tokens", 0, 512), ("writing 1 token after 512", 512, 1), ("reading 512 tokens after 1536", 1536, 512):
         gpu.clear()
         if before:
             gpu.forward(tokens[:before])
         spent.clear()
-        gpu.gpu.launch = timed
+        gpu.gpu.start = timed
         gpu.forward(tokens[before : before + now])
-        gpu.gpu.launch = launch
+        gpu.gpu.start = start
         print(f"\n  {title}: {sum(spent.values()) * 1e3:.1f} ms with a wait after every kernel")
         for name, time_spent in spent.most_common():
             print(f"    {name:18}{time_spent * 1e3:8.2f} ms")

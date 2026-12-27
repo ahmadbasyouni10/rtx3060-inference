@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from engine.gpu import Address, Gpu, pack
+from engine.gpu import Address, Gpu, Start
 
 
 @lru_cache(None)
@@ -34,13 +34,18 @@ class EmulatedGpu:
     def __init__(self):
         self.memory = []
 
-    def launch(self, file, name, blocks, threads, shared, *args):
-        if shared > self.shared_limit:
-            raise RuntimeError(f"{name} asks for {shared} bytes of shared memory, the card allows {self.shared_limit}")
-        values, pointers = pack(args)
-        status = library().emulate(name.encode(), blocks, threads, shared, pointers)
+    def prepare(self, file, name, blocks, threads, shared, *args):
+        return Start(None, name, blocks, threads, shared, args)
+
+    def start(self, s):
+        if s.shared > self.shared_limit:
+            raise RuntimeError(f"{s.name} asks for {s.shared} bytes of shared memory, the card allows {self.shared_limit}")
+        status = library().emulate(s.name.encode(), s.blocks, s.threads, s.shared, s.pointers)
         if status:
-            raise RuntimeError(f"{name}: " + ("unknown kernel" if status == 1 else f"uses more than its {shared} bytes of shared memory"))
+            raise RuntimeError(f"{s.name}: " + ("unknown kernel" if status == 1 else f"uses more than its {s.shared} bytes of shared memory"))
+
+    def launch(self, *what):
+        self.start(self.prepare(*what))
 
     def empty(self, size):
         self.memory.append(np.zeros(size + 64, np.uint8))

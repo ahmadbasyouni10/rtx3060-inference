@@ -58,6 +58,7 @@ __device__ __forceinline__ half* query_place(QueryStrip& s, int token, int d) {
 struct Item {
     int token, head;
     const float* x;
+    __device__ __forceinline__ Item(int token, int head, const float* x) : token(token), head(head), x(x) {}
     __device__ __forceinline__ Item(const float* all, int heads) {
         const int item = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
         token = item / heads, head = item % heads, x = all + (size_t)item * HEAD;
@@ -115,6 +116,26 @@ extern "C" __global__ void store_queries(const float* x, const float* scale, con
     for (int j = 0; j < 2; ++j) {
         *query_place(to, item.token, r.i + j) = to_half(r.a[j]);
         *query_place(to, item.token, r.i + j + 64) = to_half(r.b[j]);
+    }
+}
+
+// All three for a single token. x holds the token's queries, then its keys, then its values, [head][128] each.
+extern "C" __global__ void store_one(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
+                                     CacheStrip* cache, int heads, int kv_heads, int strips, int position, float eps) {
+    const int item = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, head = item < heads ? item : (item - heads) % kv_heads;
+    if (item >= heads + 2 * kv_heads) return;
+    x += (size_t)item * HEAD;
+    CacheStrip& to = cache[(size_t)head * strips + position / STRIP];
+    if (item >= heads + kv_heads) {
+        for (int d = threadIdx.x % 32; d < HEAD; d += 32) *value_place(to, position, d) = to_half(x[d]);
+        return;
+    }
+    const Rotated r(Item{0, head, x}, item < heads ? q_scale : k_scale, turns, eps);
+    for (int j = 0; j < 4; ++j) {
+        const int d = r.i + j % 2 + j / 2 * 64;
+        const half v = to_half(j < 2 ? r.a[j] : r.b[j - 2]);
+        if (item < heads) *query_place(queries[head], 0, d) = v;
+        else *key_place(to, position, d) = v;
     }
 }
 
