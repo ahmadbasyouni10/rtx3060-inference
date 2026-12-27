@@ -2,7 +2,7 @@
 
 **Code:** `engine/many.py`, `multiply_few` in `engine/prefill.py`, `mul_mat_narrow` in `engine/kernels/prefill.cu`, `store_streams` and `attention_merge` in `engine/kernels/attention.cu`. **Run:** `python -m bench.many --shapes --split --parts` (needs the RTX 3060)
 
-**Result:** for many answers to one prompt, 1.5 to 2.9 times the total writing speed of llama.cpp's fastest setting, now also with 32 answers. [Numbers and conditions](#results).
+**Result:** for many answers to one prompt, 1.5 to 3.1 times the total writing speed of llama.cpp's fastest setting, now also with 32 answers. [Numbers and conditions](#results).
 
 ## The problem
 
@@ -100,25 +100,25 @@ Qwen3 0.6B in Q4_K, one prompt shared by all streams, 128 tokens written per str
 
 | Prompt | Streams | Piece 10 | Now | llama.cpp | Against llama.cpp's better run | Each stream reads the prompt itself | Gain from sharing |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 32 | 3,105 | **6,878, 7,151** | 4,398, 4,396 | 1.6x | 5,730, 5,892 | 1.2x |
-| 512 | 128 | 8,766 | **10,760, 11,185** | 4,941, 4,926 | 2.2x | 7,543, 7,622 | 1.4x |
-| 512 | 256 | 10,443 | **11,373, 11,448** | 3,901, 3,884 | 2.9x | 7,605, 7,792 | 1.5x |
-| 2,048 | 32 | 2,540 | **6,173, 5,891** | 4,063, 4,059 | 1.5x | 2,678, 2,716 | 2.2x |
-| 2,048 | 128 | 6,994 | **8,572, 9,053** | 4,610, 4,594 | 1.9x | 2,011, 1,941 | 4.5x |
-| 2,048 | 256 | 8,083 | **9,568, 9,095** | 3,683, 3,665 | 2.5x | 1,805, 1,761 | 5.2x |
-| 4,096 | 32 | 2,042 | **5,442, 5,433** | 3,683, 3,675 | 1.5x | 1,562, 1,528 | 3.5x |
-| 4,096 | 128 | 5,478 | **7,343, 7,123** | 4,237, 4,227 | 1.7x | 887, 847 | 8.3x |
-| 4,096 | 256 | 6,193 | **7,941, 7,256** | 3,405, 3,410 | 2.2x | 807, 794 | 9.5x |
+| 512 | 32 | 3,105 | **7,324, 7,309** | 4,398, 4,396 | 1.7x | 6,050, 6,029 | 1.2x |
+| 512 | 128 | 8,766 | **11,463, 11,439** | 4,941, 4,926 | 2.3x | 7,794, 7,788 | 1.5x |
+| 512 | 256 | 10,443 | **12,185, 12,158** | 3,901, 3,884 | 3.1x | 7,992, 8,058 | 1.5x |
+| 2,048 | 32 | 2,540 | **6,362, 6,358** | 4,063, 4,059 | 1.6x | 2,876, 2,864 | 2.2x |
+| 2,048 | 128 | 6,994 | **9,287, 9,278** | 4,610, 4,594 | 2.0x | 2,028, 2,077 | 4.5x |
+| 2,048 | 256 | 8,083 | **9,894, 9,891** | 3,683, 3,665 | 2.7x | 1,767, 1,825 | 5.5x |
+| 4,096 | 32 | 2,042 | **5,540, 5,575** | 3,683, 3,675 | 1.5x | 1,597, 1,589 | 3.5x |
+| 4,096 | 128 | 5,478 | **7,519, 7,497** | 4,237, 4,227 | 1.8x | 885, 899 | 8.4x |
+| 4,096 | 256 | 6,193 | **7,899, 8,103** | 3,405, 3,410 | 2.3x | 825, 825 | 9.7x |
 
 The conditions:
 
-- **This engine's runs were not on a quiet card.** Discord used up to 76% of it at moments, and VS Code up to 26%. A quiet run may be faster.
-- llama.cpp is build b12973 with `LLAMA_KV_ROWS_DISABLE=1`, its fastest setting here. It ran on a quiet card, in an earlier session and not in turns with this engine.
-- This engine ran in WSL, llama.cpp on Windows.
+- Discord, VS Code and Chrome did not use the card during this engine's two runs. In the second run Windows Explorer showed up in one sample, at 9%. The two runs agree within 3%. Three more runs with Chrome on the card were about 2 to 3% slower in nearly every row.
+- **The two engines were not timed in turns.** llama.cpp is build b12973 with `LLAMA_KV_ROWS_DISABLE=1`, its fastest setting here, from an earlier session on a quiet card. Ten later llama.cpp runs with Chrome on the card were 2 to 8% slower, so I use the earlier ones.
+- **This engine ran in WSL, llama.cpp on Windows.** I have not measured how much the two systems differ.
 - This engine samples at temperature 0.7 on the GPU. llama.cpp's benchmark does not sample, and copies all scores to the CPU at each step.
 - This is writing speed for one small model and one shared prompt. Reading the prompt is not included, and it says nothing about a single answer.
 
-**Is it a 10x?** Not against llama.cpp. The largest factor is the last column: 9.5x with a 4,096-token prompt and 256 streams, against the same engine when every stream reads the prompt for itself. That idea is known: [piece 10](10-many-answers.md) names the papers.
+**Is it a 10x?** Not against llama.cpp. The largest factor is the last column: 9.7x with a 4,096-token prompt and 256 streams, against the same engine when every stream reads the prompt for itself. That idea is known: [piece 10](10-many-answers.md) names the papers.
 
 **Are the answers right?** On the same text, the scores after 48 tokens correlate with the CPU engine's by 0.9933 or more, 0.9984 in the median. In 2 of the 48 the best token differs, and there the two candidates are at most 0.10 apart. Piece 10 explains why 8-bit rounding does that.
 
@@ -128,4 +128,4 @@ python -m bench.many --model qwen3-0.6b-q4k.gguf
 python -m bench.many --speed --model qwen3-0.6b-q4k.gguf
 ```
 
-**Still to do:** a run on a quiet card, in turns with llama.cpp.
+**Still to do:** both engines on Windows, in turns.
