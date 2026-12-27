@@ -1,6 +1,6 @@
 # rtx3060-inference
 
-A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It answers questions with Qwen3 0.6B on the CPU. The first GPU kernel is in and is timed on its own.
+A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It runs Qwen3 0.6B on the CPU or the GPU.
 
 ```bash
 python3 -m venv .venv
@@ -12,6 +12,8 @@ python -m unittest discover tests
 
 pip install -r requirements-gpu.txt     # the rest needs the RTX 3060
 python -m bench.prefill                 # check and time the prompt-reading kernel
+python generate.py "What is a GPU?" --gpu
+python measure.py                       # GPU answers against the CPU, then speed
 ```
 
 ## How a question becomes an answer
@@ -21,7 +23,7 @@ python -m bench.prefill                 # check and time the prompt-reading kern
       |   engine/tokenizer.py     text -> token numbers
       v
 [3838, 374, 264, 22670, 30]
-      |   engine/reference.py    28 layers of attention and MLP
+      |   engine/gpu_model.py    28 layers of attention and MLP
       v
 one score for each of 151,936 possible next tokens
       |   generate.py             take the highest score, add it to the text, repeat
@@ -40,7 +42,7 @@ Each one is a pull request with its own readme.
 | 3 | [The whole model on the CPU, as the answer key](docs/3-reference.md) | done |
 | 4 | [Shrink the weights to 4 bits](docs/4-four-bit.md) | done |
 | 5 | [The prompt-reading kernel: matrix x matrix](docs/5-prefill-kernel.md) | done |
-| 6 | The whole model on the GPU | |
+| 6 | [The whole model on the GPU](docs/6-gpu-model.md) | done |
 | 7 | The token-writing kernel: matrix x vector | |
 | 8 | Flash Attention for the 3060 | |
 | 9 | Qwen3 8B, and a fair race with llama.cpp | |

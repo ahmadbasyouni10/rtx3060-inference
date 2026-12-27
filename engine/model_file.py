@@ -28,15 +28,18 @@ class ModelFile:
         # memmap does not read the file yet. The disk is only touched when a table is used.
         self.bytes = np.memmap(path, np.uint8, "r", offset=8 + index_size)
 
-    def table(self, name):
-        """One weight table as ordinary 32-bit floats."""
+    def raw(self, name):
+        """One weight table as stored: 16-bit patterns."""
         entry = self.index[name]
         if entry["dtype"] != "BF16":
             raise ValueError(f"{name} is stored as {entry['dtype']}, only BF16 is supported")
         start, end = entry["data_offsets"]
-        half = self.bytes[start:end].view(np.uint16)
+        return self.bytes[start:end].view(np.uint16).reshape(entry["shape"])
+
+    def table(self, name):
+        """One weight table as ordinary 32-bit floats."""
         # BF16 is the top 16 bits of a 32-bit float, so putting 16 zero bits underneath restores the number.
-        return (half.astype(np.uint32) << 16).view(np.float32).reshape(entry["shape"])
+        return (self.raw(name).astype(np.uint32) << 16).view(np.float32)
 
 
 def main():
