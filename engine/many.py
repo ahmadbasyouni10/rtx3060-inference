@@ -85,10 +85,15 @@ class Many(GpuModel):
         return self.kv_heads * ceil(ceil(streams, STRIP) * self.flash.share, self.warps)
 
     def best_parts(self, streams, length):
-        """More parts fill the card better, but a part should not be too short: its first read has to be waited for."""
+        """More parts fill the card better, but every part is one more result to store and merge. The two numbers are
+        microseconds on the 3060, fitted to `python -m bench.many --split`."""
         room = 28 * min(16 // self.warps, 101376 // (24576 + 4096 * self.warps))  # blocks that run at once
-        allowed = [p for p in PARTS if p == 1 or length >= p * 128]
-        return min(allowed, key=lambda p: ceil(self.blocks_per_part(streams) * p, room) / p)
+
+        def cost(parts):
+            rounds = ceil(self.blocks_per_part(streams) * parts, room)
+            return 0.07 * length * rounds / parts + (0.055 * streams * parts if parts > 1 else 0)
+
+        return min(PARTS, key=cost)
 
     def read_prompt(self, layer, streams, parts):
         """The kernels of attention over the shared prompt."""
