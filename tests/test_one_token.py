@@ -6,7 +6,7 @@ import numpy as np
 
 from engine.attention import Attention
 from engine.four_bit import restore, to_strips
-from engine.mat_vec import blocks as shape
+from engine.mat_vec import size
 from engine.reference import rms_norm
 from tests.emulated_gpu import test_gpu
 from tests.test_prefill import random_blocks
@@ -31,7 +31,7 @@ class OneTokenTest(unittest.TestCase):
                 vector, x = rng.standard_normal(columns).astype(np.float32), rng.standard_normal(rows).astype(np.float32) * 10
                 scale = rng.uniform(1, 3, rows).astype(np.float32)
                 on_gpu, scaled, squares = gpu.upload(x), gpu.empty(rows * 4), gpu.empty(rows // 32 * 4)
-                gpu.launch("mat_vec.cu", "mat_vec_add", *shape(rows), gpu.upload(to_strips(blocks)), gpu.upload(vector), on_gpu,
+                gpu.launch("mat_vec.cu", "mat_vec_add", *size(rows, columns), gpu.upload(to_strips(blocks)), gpu.upload(vector), on_gpu,
                            gpu.upload(scale), scaled, squares, columns)
                 want = x + restore(blocks).astype(np.float64) @ vector
                 self.close(gpu.download(on_gpu, rows), want)
@@ -50,9 +50,9 @@ class OneTokenTest(unittest.TestCase):
                 inputs = both, gpu.upload(x * scale), gpu.upload(groups_of_32(x))
                 normed, out = rms_norm(x, scale, EPS), gpu.empty(rows * 4)
                 g, u = restore(gate).astype(np.float64) @ normed, restore(up).astype(np.float64) @ normed
-                gpu.launch("mat_vec.cu", "norm_mat_vec", *shape(rows), *inputs, out, columns, EPS)
+                gpu.launch("mat_vec.cu", "norm_mat_vec", *size(rows, columns), *inputs, out, columns, EPS)
                 self.close(gpu.download(out, rows), g)
-                gpu.launch("mat_vec.cu", "norm_mat_vec_gated", *shape(rows, 2), *inputs, out, rows, columns, EPS)
+                gpu.launch("mat_vec.cu", "norm_mat_vec_gated", *size(rows, columns, 2), *inputs, out, rows, columns, EPS)
                 self.close(gpu.download(out, rows), g / (1 + np.exp(-g)) * u)
 
     def test_attention_step(self):
