@@ -38,12 +38,19 @@ def answers(many, tokenizer, path):
     text = many.write(WRITE, temperature=0)[0].tolist()
     together, apart = (scores_along(many, prompt, text, way) for way in (True, False))
     compare(tokenizer, "prompt read together against read by each stream", together, apart)
-    file = open_model(path) if path.endswith(".gguf") else FourBitFile(path)
-    cpu = Reference(file)
-    if cpu.output is cpu.embedding:  # FourBitFile leaves this matrix in 16 bits, the GPU has it in 4
-        cpu.embedding = cpu.output = restore(file.blocks("model.embed_tokens.weight"))
+    cpu = cpu_engine(path)
     cpu.forward(prompt)
     compare(tokenizer, "GPU against the CPU engine", together, [cpu.forward([token]) for token in text[:48]])
+
+
+def cpu_engine(path):
+    """The CPU engine with the same 4-bit weights as the GPU."""
+    if path.endswith(".gguf"):
+        return Reference(open_model(path))
+    cpu = Reference(FourBitFile(path))
+    if cpu.output is cpu.embedding:  # FourBitFile leaves this matrix in 16 bits, the GPU has it in 4
+        cpu.embedding = cpu.output = restore(open_model(path).blocks("model.embed_tokens.weight"))
+    return cpu
 
 
 def scores_along(many, prompt, text, together):
