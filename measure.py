@@ -65,6 +65,31 @@ def speed(gpu, tokens):
         print(f"  {name:10}{count / seconds(work):10.1f} tokens/s")
 
 
+def inside_graph(gpu, again=50):
+    """Milliseconds per written token for each kind of step, without waits: every step is repeated in a graph of its own."""
+    gpu.gpu.write(gpu.tokens, np.array([1, 512], np.int32))  # a token and its position, 512
+    gpu, starts, spent = gpu.gpu, gpu.one_token.starts, collections.Counter()
+    gpu.time(lambda: gpu.start(starts[1]))  # warms the card up
+    seen = {}
+    for s in starts:
+        size = s.values[-1].value  # tells the two uses of mat_vec_add apart: the number of columns
+        kind = f"{s.name:20}{s.blocks:5} blocks" + (f" x {size:5} columns" if s.name == "mat_vec_add" else "")
+        if kind not in seen:  # the layers are all alike
+            recording = gpu.record([s] * again)
+            seen[kind] = statistics.median(seconds_once(gpu, recording) for _ in range(9)) / again * 1e3
+        spent[kind] += seen[kind]
+    print(f"\n  writing 1 token, every kernel timed inside a graph: {sum(spent.values()):.2f} ms")
+    for kind, ms in spent.most_common():
+        print(f"    {kind:48}{ms:8.2f} ms{seen[kind] * 1e3:8.1f} µs each")
+
+
+def seconds_once(gpu, recording):
+    begin = time.perf_counter()
+    gpu.play(recording)
+    check(gpu.cu.cuCtxSynchronize)
+    return time.perf_counter() - begin
+
+
 def parts(gpu, tokens):
     """Waits after every kernel. That adds overhead, so read these as shares and not as the real total."""
     start, play, spent = gpu.gpu.start, gpu.gpu.play, collections.Counter()
@@ -102,6 +127,7 @@ def main():
     speed(gpu, tokens)
     if args.parts:
         parts(gpu, tokens)
+        inside_graph(gpu)
 
 
 if __name__ == "__main__":

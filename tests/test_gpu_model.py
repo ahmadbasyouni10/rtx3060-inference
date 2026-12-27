@@ -68,7 +68,7 @@ class RoundedFile(TinyFile):
 
 
 class Recorder(Reference):
-    """Keeps the output of the last layer's MLP, which the GPU engine leaves in its `out` buffer."""
+    """Keeps the output of the last layer's MLP, which the GPU engine leaves in its `out` buffer when it reads a prompt."""
 
     def feed_forward(self, x, layer):
         self.last = super().feed_forward(x, layer)
@@ -94,6 +94,9 @@ class GpuModelTest(unittest.TestCase):
         for tokens in parts:
             got, want = self.model.forward(tokens), self.reference.forward(tokens)
             self.assertLess(np.abs(got - want).max(), 0.15 * np.abs(want).max())
+            if len(tokens) == 1:  # one_token.py has no step that leaves the MLP's output behind, so take the scores
+                errors.append(np.abs(got - want).max() / np.abs(want).max())
+                continue
             last = self.model.gpu.download(self.model.buffer["out"], self.reference.last.shape)
             errors += (np.abs(last - self.reference.last).max(1) / np.abs(self.reference.last).max()).tolist()
         self.assertLess(max(errors), 0.15)

@@ -81,15 +81,52 @@ extern "C" __global__ void mat_vec(const WeightStrip* weights, const float* x, f
     if (threadIdx.x < 32) y[blockIdx.x * ROWS_STRIP + threadIdx.x] = total(partial, threadIdx.x);
 }
 
-// Both halves of the MLP in one go: y = silu(gate * x) * (up * x). The two matrices follow each other in memory, `rows` rows
-// each. Warps 0-7 of a block compute a strip of `gate`, warps 8-15 the same strip of `up`.
-extern "C" __global__ void mat_vec_gated(const WeightStrip* weights, const float* x, float* y, int rows, int K) {
+// ------------------------------------------------------------------------------------------------ with the steps around it
+//
+// Between two multiplies, a layer does x += y and out = x / rms(x) * scale. As a kernel of its own that is short, but the
+// card's memory is almost idle while it runs. So the multiply before it does nearly all of it: it updates its 32 numbers of
+// x and leaves x * scale, and their sum of squares, behind. Only 1 / rms(x) is missing, because that needs all of x. The next
+// multiply works it out from the hidden / 32 sums. It is one factor for the whole vector, so it can wait until the end:
+// W * (x * scale / rms) = W * (x * scale) / rms.
+
+__device__ __forceinline__ float inverse_rms(const float* squares, int hidden, float eps) {
+    float sum = 0;
+    for (int i = threadIdx.x % 32; i < hidden / ROWS_STRIP; i += 32) sum += squares[i];
+    return 1.0f / sqrtf(sum_over(sum, 32) / hidden + eps);
+}
+
+// x += W * in, then scaled = x * scale. `scale` belongs to the norm that comes next.
+extern "C" __global__ void mat_vec_add(const WeightStrip* weights, const float* in, float* x, const float* scale, float* scaled, float* squares,
+                                       int K) {
+    float* partial = (float*)shared_memory;
+    multiply_part(weights + (size_t)blockIdx.x * (K / K_SB), in, partial, K, threadIdx.x / 32);
+    __syncthreads();
+    if (threadIdx.x >= 32) return;
+    const int row = blockIdx.x * ROWS_STRIP + threadIdx.x;
+    const float now = x[row] + total(partial, threadIdx.x), sum = sum_over(now * now, 32);
+    x[row] = now, scaled[row] = now * scale[row];
+    if (threadIdx.x == 0) squares[blockIdx.x] = sum;
+}
+
+// y = W * scaled / rms(x)
+extern "C" __global__ void norm_mat_vec(const WeightStrip* weights, const float* scaled, const float* squares, float* y, int K, float eps) {
+    float* partial = (float*)shared_memory;
+    multiply_part(weights + (size_t)blockIdx.x * (K / K_SB), scaled, partial, K, threadIdx.x / 32);
+    __syncthreads();
+    if (threadIdx.x < 32) y[blockIdx.x * ROWS_STRIP + threadIdx.x] = total(partial, threadIdx.x) * inverse_rms(squares, K, eps);
+}
+
+// Both halves of the MLP: y = silu(gate * v) * (up * v), with v = scaled / rms(x). The two matrices follow each other in
+// memory, `rows` rows each. Warps 0-7 of a block compute a strip of `gate`, warps 8-15 the same strip of `up`.
+extern "C" __global__ void norm_mat_vec_gated(const WeightStrip* weights, const float* scaled, const float* squares, float* y, int rows, int K,
+                                              float eps) {
     float* partial = (float*)shared_memory;  // [gate or up][warp][row]
     const int warp = threadIdx.x / 32, part = warp / WARPS;
     const int strip = blockIdx.x + part * (rows / ROWS_STRIP);
-    multiply_part(weights + (size_t)strip * (K / K_SB), x, partial + part * WARPS * 32, K, warp % WARPS);
+    multiply_part(weights + (size_t)strip * (K / K_SB), scaled, partial + part * WARPS * 32, K, warp % WARPS);
     __syncthreads();
     if (threadIdx.x >= 32) return;
-    const float gate = total(partial, threadIdx.x), up = total(partial + WARPS * 32, threadIdx.x);
+    const float inv = inverse_rms(squares, K, eps);
+    const float gate = total(partial, threadIdx.x) * inv, up = total(partial + WARPS * 32, threadIdx.x) * inv;
     y[blockIdx.x * ROWS_STRIP + threadIdx.x] = gate / (1.0f + expf(-gate)) * up;
 }

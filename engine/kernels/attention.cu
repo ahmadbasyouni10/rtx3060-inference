@@ -119,24 +119,24 @@ extern "C" __global__ void store_queries(const float* x, const float* scale, con
     }
 }
 
-// All three for a single token. x holds the token's queries, then its keys, then its values, [head][128] each.
-// `now` is the token's number and its position. The position comes from memory so that the arguments never change.
-extern "C" __global__ void store_one(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
-                                     CacheStrip* cache, const int* now, int heads, int kv_heads, int strips, float eps) {
-    const int position = now[1];
-    const int item = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, head = item < heads ? item : (item - heads) % kv_heads;
-    if (item >= heads + 2 * kv_heads) return;
+// All three for a single token and the cache head of this block. x holds the token's queries, then its keys, then its values,
+// [head][128] each. One warp per query head, one for the key and one for the value.
+__device__ __forceinline__ void store_one(const float* x, const float* q_scale, const float* k_scale, const float2* turns, QueryStrip* queries,
+                                          CacheStrip* cache, int position, int kv_heads, int share, int strips, float eps) {
+    const int warp = threadIdx.x / 32, kv_head = blockIdx.x, heads = kv_heads * share;
+    if (warp >= share + 2) return;
+    const int item = warp < share ? kv_head * share + warp : heads + (warp - share) * kv_heads + kv_head;
     x += (size_t)item * HEAD;
-    CacheStrip& to = cache[(size_t)head * strips + position / STRIP];
-    if (item >= heads + kv_heads) {
+    CacheStrip& to = cache[(size_t)kv_head * strips + position / STRIP];
+    if (warp == share + 1) {
         for (int d = threadIdx.x % 32; d < HEAD; d += 32) *value_place(to, position, d) = to_half(x[d]);
         return;
     }
-    const Rotated r(Item{0, head, x}, item < heads ? q_scale : k_scale, turns + position * (HEAD / 2), eps);
+    const Rotated r(Item{0, item, x}, warp < share ? q_scale : k_scale, turns + position * (HEAD / 2), eps);
     for (int j = 0; j < 4; ++j) {
         const int d = r.i + j % 2 + j / 2 * 64;
         const half v = to_half(j < 2 ? r.a[j] : r.b[j - 2]);
-        if (item < heads) *query_place(queries[head], 0, d) = v;
+        if (warp < share) *query_place(queries[item], 0, d) = v;
         else *key_place(to, position, d) = v;
     }
 }
@@ -412,9 +412,15 @@ extern "C" __global__ __maxnreg__(128) void attention_one(const QueryStrip* quer
     one_token(queries, cache, out, share, strips, start);
 }
 
-// The same, with the position from memory, like store_one.
-extern "C" __global__ __maxnreg__(128) void attention_now(const QueryStrip* queries, const CacheStrip* cache, const int* now, float* out, int share, int strips) {
-    one_token(queries, cache, out, share, strips, now[1]);
+// Puts the token into the cache first. After the barrier every thread of the block sees what the others have written.
+// `now` is the token's number and its position. The position comes from memory so that the arguments never change.
+extern "C" __global__ __maxnreg__(128) void attention_step(const float* x, const float* q_scale, const float* k_scale, const float2* turns,
+                                                          QueryStrip* queries, CacheStrip* cache, const int* now, float* out, int kv_heads,
+                                                          int share, int strips, float eps) {
+    const int position = now[1];
+    store_one(x, q_scale, k_scale, turns, queries, cache, position, kv_heads, share, strips, eps);
+    __syncthreads();
+    one_token(queries, cache, out, share, strips, position);
 }
 
 // One block of 4 warps per stream and cache head. `own` is [stream][cache head][own_strips]. With finish = 0, this covers the
