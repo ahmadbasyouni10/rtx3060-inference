@@ -5,6 +5,7 @@ import time
 
 import numpy as np
 
+from engine.four_bit import FourBitFile
 from engine.model_file import ModelFile
 from engine.reference import Reference
 from engine.tokenizer import Tokenizer, chat_prompt
@@ -27,11 +28,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("message")
     parser.add_argument("--limit", type=int, default=200, help="most tokens to write")
+    parser.add_argument("--four-bit", action="store_true", help="use weights rounded to 4 bits")
     args = parser.parse_args()
 
     folder = "models/Qwen3-0.6B"
     tokenizer = Tokenizer(folder)
-    model = Reference(ModelFile(folder))
+    model = Reference((FourBitFile if args.four_bit else ModelFile)(folder))
     prompt = tokenizer.encode(chat_prompt(args.message))
     written, shown, start, first = [], "", time.perf_counter(), None
     for token in generate(model, prompt, args.limit):

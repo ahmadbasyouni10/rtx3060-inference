@@ -1,6 +1,6 @@
 # rtx3060-inference
 
-A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It answers questions with Qwen3 0.6B on the CPU. The GPU comes next.
+A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It answers questions with Qwen3 0.6B on the CPU, with 16-bit or 4-bit weights. The GPU comes next.
 
 ```bash
 python3 -m venv .venv
@@ -35,7 +35,7 @@ Each one is a pull request with its own readme.
 | 1 | [Open the model file](docs/1-model-file.md) | done |
 | 2 | [Text to tokens and back](docs/2-tokenizer.md) | done |
 | 3 | [The whole model on the CPU, as the answer key](docs/3-reference.md) | done |
-| 4 | Shrink the weights to 4 bits | |
+| 4 | [Shrink the weights to 4 bits](docs/4-four-bit.md) | done |
 | 5 | The prompt-reading kernel: matrix x matrix | |
 | 6 | The whole model on the GPU | |
 | 7 | The token-writing kernel: matrix x vector | |
