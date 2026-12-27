@@ -1,6 +1,6 @@
 # rtx3060-inference
 
-A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It runs Qwen3 0.6B on the CPU or the GPU.
+A language model engine, built from scratch for one graphics card: the RTX 3060 12 GB. It runs Qwen3 on the CPU or the GPU.
 
 ```bash
 python3 -m venv .venv
@@ -47,4 +47,4 @@ Each one is a pull request with its own readme.
 | 6 | [The whole model on the GPU](docs/6-gpu-model.md) | done |
 | 7 | [The token-writing kernel: matrix x vector](docs/7-mat-vec.md) | done |
 | 8 | [Flash Attention for the 3060](docs/8-flash-attention.md) | done |
-| 9 | Qwen3 8B, and a fair race with llama.cpp | |
+| 9 | [Qwen3 8B, and a fair race with llama.cpp](docs/9-race.md) | done |

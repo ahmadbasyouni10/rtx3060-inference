@@ -1,6 +1,6 @@
 """Piece 6: the model on the GPU. Same steps as reference.py, same answers up to rounding.
 
-Weights in the layers are 4-bit. Reading a prompt multiplies by them with the kernel of piece 5, writing with piece 7's.
+All matrices are 4-bit. Reading a prompt multiplies by them with the kernel of piece 5, writing with piece 7's.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from engine.attention import Attention
-from engine.four_bit import quantize, to_strips
+from engine.four_bit import to_strips
 from engine.gpu import Gpu
 from engine.mat_vec import mat_vec
 from engine.prefill import SUPER, multiply, round_activations
@@ -20,8 +20,10 @@ def ceil(a, b):
     return -(-a // b)
 
 
-def prepare(table):
-    return to_strips(quantize(table)) if table.ndim == 2 else table
+def prepare(file, name):
+    """Matrices as 4-bit strips, vectors as they are."""
+    table = file.raw(name)
+    return to_strips(file.blocks(name)) if table.ndim == 2 else file.table(name)
 
 
 class GpuModel:
@@ -34,12 +36,13 @@ class GpuModel:
         if self.head != 128:
             raise ValueError("the attention kernels are written for heads of 128 numbers")
 
-        self.embedding = gpu.upload(file.raw("model.embed_tokens.weight"))
+        self.embedding = gpu.upload(prepare(file, "model.embed_tokens.weight"))
+        self.output = self.embedding if c["tie_word_embeddings"] else gpu.upload(prepare(file, "lm_head.weight"))
         self.final_norm = gpu.upload(file.table("model.norm.weight"))
         self.weights = [{} for _ in range(self.layers)]
         names = [n for n in file.index if ".layers." in n]
         with ThreadPoolExecutor() as pool:
-            for name, table in zip(names, pool.map(lambda n: prepare(file.table(n)), names)):
+            for name, table in zip(names, pool.map(lambda n: prepare(file, n), names)):
                 layer, short = name.removeprefix("model.layers.").removesuffix(".weight").split(".", 1)
                 self.weights[int(layer)][short] = gpu.upload(table)
 
@@ -120,5 +123,5 @@ class GpuModel:
                     self.step("add", ceil(count * self.hidden, 256), b["x"], b["out"], count * self.hidden)
             self.position += count
         self.norm(b["x"] + (count - 1) * self.hidden * 4, self.final_norm, b["normed"], 1)
-        self.step("score", ceil(self.vocabulary, 8), self.embedding, b["normed"], self.scores, self.vocabulary, self.hidden)
+        mat_vec(self.gpu, self.output, b["normed"], self.scores, self.vocabulary, self.hidden)
         return self.gpu.download(self.scores, self.vocabulary)

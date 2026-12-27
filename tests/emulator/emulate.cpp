@@ -21,7 +21,6 @@
 #define __forceinline__ inline
 typedef uint32_t u32;
 struct uint2 { u32 x, y; };
-struct ushort4 { unsigned short x, y, z, w; };
 struct alignas(16) uint4 { u32 x, y, z, w; };
 struct float2 { float x, y; };
 struct alignas(16) float4 { float x, y, z, w; };
@@ -192,7 +191,7 @@ extern "C" int emulate(const char* name, int blocks, int threads, int shared, vo
 #define KERNEL(k) if (n == #k) { run(blocks, threads, prepare(k, args)); return overflow ? 2 : 0; }
     KERNEL(quantize_fine) KERNEL(quantize_super) KERNEL(mul_mat_i2f) KERNEL(mul_mat_super)
     KERNEL(mat_vec) KERNEL(embed) KERNEL(rms_norm)
-    KERNEL(apply_gate) KERNEL(add) KERNEL(score)
+    KERNEL(apply_gate) KERNEL(add)
     KERNEL(store_queries) KERNEL(store_keys) KERNEL(store_values)
     KERNEL(attention_many) KERNEL(attention_one)
     return 1;

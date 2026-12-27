@@ -1,7 +1,8 @@
 """Checks the GPU engine against the CPU engine, then measures its speed.
 
-python measure.py            answers, then speed
-python measure.py --parts    also where the time goes, kernel by kernel
+python measure.py                              answers, then speed
+python measure.py --parts                      also where the time goes, kernel by kernel
+python measure.py --speed --model file.gguf    only speed, for a model that is too large for the CPU engine
 """
 
 import argparse
@@ -11,26 +12,31 @@ import time
 
 import numpy as np
 
-from engine.four_bit import FourBitFile
+from engine.four_bit import FourBitFile, restore
 from engine.gpu import check
 from engine.gpu_model import GpuModel
-from engine.model_file import ModelFile
 from engine.reference import Reference
 from engine.tokenizer import Tokenizer, chat_prompt
+from generate import DEFAULT, open_model
 
-FOLDER = "models/Qwen3-0.6B"
 QUESTIONS = "What is a GPU?", "Write a Python function that reverses a string.", "ما هي عاصمة مصر؟"
 
 
-def compare(gpu, tokenizer):
-    """The GPU also rounds activations to 8 bits, so the scores are close and not equal."""
-    cpu = Reference(FourBitFile(FOLDER))
+def compare(gpu, tokenizer, path):
+    """The GPU also rounds activations to 8 bits, so the scores are close and not equal. A near-tie can come out differently."""
+    if path.endswith(".gguf"):
+        cpu = Reference(open_model(path))
+    else:  # FourBitFile leaves the embedding as it is, but the GPU has that in 4 bits too
+        cpu, embedding = Reference(FourBitFile(path)), "model.embed_tokens.weight"
+        cpu.embedding = cpu.output = restore(open_model(path).blocks(embedding))
     for question in QUESTIONS:
         tokens = tokenizer.encode(chat_prompt(question))
         gpu.clear(), cpu.clear()
         a, b = gpu.forward(tokens), cpu.forward(tokens)
-        top = "same" if a.argmax() == b.argmax() else "DIFFERENT"
-        print(f"  correlation {np.corrcoef(a, b)[0, 1]:.5f}   {top} next token   {question}")
+        ours, theirs = int(a.argmax()), int(b.argmax())
+        top = "same next token" if ours == theirs else (
+            f"GPU {tokenizer.decode([ours])!r}, CPU {tokenizer.decode([theirs])!r}, which the CPU scores {b[theirs] - b[ours]:.2f} higher")
+        print(f"  correlation {np.corrcoef(a, b)[0, 1]:.5f}   {question}   {top}")
 
 
 def seconds(work, repeats=5):
@@ -43,16 +49,20 @@ def seconds(work, repeats=5):
 
 
 def speed(gpu, tokens):
-    print("\n  prompt     read it          then write")
-    for size in 128, 512, 2048:
-        def read():
-            gpu.clear()
-            gpu.forward(tokens[:size])
+    """The same three numbers that llama-bench prints with -p 512,2048 -n 128. Each starts from an empty text."""
+    def read(size):
+        gpu.clear()
+        gpu.forward(tokens[:size])
 
-        read()
-        reading = seconds(read)
-        writing = seconds(lambda: gpu.forward([tokens[0]]), 20)
-        print(f"  {size:5} {size / reading:9.0f} tokens/s {1 / writing:9.1f} tokens/s")
+    def write():
+        gpu.clear()
+        for token in tokens[:128]:
+            gpu.forward([token])
+
+    print()
+    for name, count, work in ("read 512", 512, lambda: read(512)), ("read 2048", 2048, lambda: read(2048)), ("write 128", 128, write):
+        work()
+        print(f"  {name:10}{count / seconds(work):10.1f} tokens/s")
 
 
 def parts(gpu, tokens):
@@ -81,10 +91,13 @@ def parts(gpu, tokens):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--parts", action="store_true")
+    parser.add_argument("--speed", action="store_true", help="skip the comparison with the CPU")
+    parser.add_argument("--model", default=DEFAULT, help="a model folder or a .gguf file")
     args = parser.parse_args()
-    tokenizer, gpu = Tokenizer(FOLDER), GpuModel(ModelFile(FOLDER))
-    print("Next-token scores, GPU against CPU, same 4-bit weights")
-    compare(gpu, tokenizer)
+    gpu = GpuModel(open_model(args.model))
+    if not args.speed:
+        print("Next-token scores, GPU against CPU, same 4-bit weights")
+        compare(gpu, Tokenizer(DEFAULT), args.model)
     tokens = np.random.default_rng(0).integers(0, 150000, 4096).tolist()  # speed does not depend on the words
     speed(gpu, tokens)
     if args.parts:

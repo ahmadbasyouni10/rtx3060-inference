@@ -41,6 +41,12 @@ class ModelFile:
         # BF16 is the top 16 bits of a 32-bit float, so putting 16 zero bits underneath restores the number.
         return (self.raw(name).astype(np.uint32) << 16).view(np.float32)
 
+    def blocks(self, name):
+        """One matrix in Q4_K, see four_bit.py."""
+        from engine.four_bit import quantize
+
+        return quantize(self.table(name))
+
 
 def main():
     model = ModelFile("models/Qwen3-0.6B")
