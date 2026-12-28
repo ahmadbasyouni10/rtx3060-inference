@@ -63,13 +63,7 @@ extern "C" __global__ void add_norm(float* x, const float* y, const float* scale
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) out[i] = x[i] * inv * scale[i];
 }
 
-// The MLP's activation: gate = silu(gate) * up.
-extern "C" __global__ void apply_gate(float* gate, const float* up, int size) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < size) gate[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
-}
-
-// The same for a prompt whose tokens have their `gate` and `up` next to each other: gate_up is [token][gate, up][wide].
+// The MLP's activation: out = silu(gate) * up. gate_up is [token][gate, up][wide].
 extern "C" __global__ void gate_prompt(const float* gate_up, float* out, int count, int wide) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, token = i / wide;
     if (token >= count) return;
@@ -83,8 +77,8 @@ extern "C" __global__ void add(float* x, const float* y, int size) {
 }
 
 // Streams are all at the same position, and store_queries wants a row of 64 angles for each.
-extern "C" __global__ void repeat_turn(const float2* turns, float2* out) {
-    if (threadIdx.x < 64) out[blockIdx.x * 64 + threadIdx.x] = turns[threadIdx.x];
+extern "C" __global__ void next_token(Now* now) {
+    if (threadIdx.x == 0) ++now->length;
 }
 
 __device__ __forceinline__ u32 scramble(u32 x) {  // the finaliser of MurmurHash3
@@ -99,10 +93,11 @@ __device__ __forceinline__ u32 scramble(u32 x) {  // the finaliser of MurmurHash
 struct Best { float score; int token; };
 __device__ __forceinline__ void keep_better(Best& a, Best b) { if (b.score > a.score || (b.score == a.score && b.token < a.token)) a = b; }
 
-extern "C" __global__ void choose(const float* scores, int* tokens, int* history, int vocabulary, int stride, float temperature, int seed) {
+extern "C" __global__ void choose(const float* scores, int* tokens, int* history, int vocabulary, int stride, const Now* now, int streams) {
     Best* shared = (Best*)shared_memory;
     const int stream = blockIdx.x;
-    const u32 noise = scramble((u32)seed * 0x9E3779B9u + stream);
+    const float temperature = now->temperature;
+    const u32 noise = scramble(((u32)now->seed * 1000003u + now->length) * 0x9E3779B9u + stream);
     scores += (size_t)stream * stride;
     Best best = {-3.4e38f, 0};
     for (int i = threadIdx.x; i < vocabulary; i += blockDim.x) {
@@ -122,5 +117,5 @@ extern "C" __global__ void choose(const float* scores, int* tokens, int* history
     __syncthreads();
     if (threadIdx.x) return;
     for (int w = 1; w < blockDim.x / 32; ++w) keep_better(best, shared[w]);
-    tokens[stream] = history[stream] = best.token;
+    tokens[stream] = history[(size_t)now->length * streams + stream] = best.token;
 }

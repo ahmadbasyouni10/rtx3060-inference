@@ -90,3 +90,10 @@ struct RowScales {
         d = from_half(v.w & 0xFFFF), dmin = from_half(v.w >> 16);
     }
 };
+
+// Many answers (engine/many.py): what changes from step to step. Kernels in a graph can't get new arguments, so they read it here.
+struct Now {
+    int prompt, length;  // tokens in the shared prompt, and tokens each stream has read after it
+    int seed;
+    float temperature;
+};

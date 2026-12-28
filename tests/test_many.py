@@ -9,9 +9,10 @@ import numpy as np
 
 from bench.many import cpu_engine
 from engine.attention import CACHE_STRIP, Attention
-from engine.gpu_model import GpuModel
-from engine.many import Many
 from engine.four_bit import quantize, restore
+from engine.gpu_model import GpuModel
+from engine.many import NOW, PARTS, Many
+from engine.prefill import SHAPES
 from engine.reference import softmax
 from tests.emulated_gpu import test_gpu
 from tests.test_attention import EPS, Case
@@ -41,21 +42,25 @@ class ManyAttentionTest(unittest.TestCase):
             attention.launch("store_values", -(-streams * kv_heads // 8), gpu.upload(own_v[p]), own, 1, streams * kv_heads, own_strips, p)
         attention.launch("store_queries", -(-streams * heads // 8), gpu.upload(q), ones, turns, queries, streams, heads, share, EPS)
 
+        now = gpu.upload(np.array([(prompt, length - 1, 0, 0)], NOW))  # the newest token is not counted yet
         want = np.empty_like(q)
         for head in range(heads):
             kv = head // share
             for s in range(streams):
                 k, v = np.vstack([unit(past.k[:, kv]), unit(own_k[:, s, kv])]), np.vstack([half(past.v[:, kv]), half(own_v[:, s, kv])])
                 want[s, head] = softmax(k @ unit(q[s, head]) / np.float32(np.sqrt(128))) @ v
-        for together in True, False:
-            with self.subTest(heads=heads, kv_heads=kv_heads, prompt=prompt, length=length, streams=streams, warps=warps, together=together):
+        for parts in 0, 1, 3, 7:  # 0: attention_own reads the prompt too
+            with self.subTest(heads=heads, kv_heads=kv_heads, prompt=prompt, length=length, streams=streams, warps=warps, parts=parts):
                 out, state = gpu.empty(q.nbytes), gpu.empty(streams * heads * 8)
+                part_state, part_out = gpu.empty(7 * streams * heads * 8), gpu.empty(7 * q.nbytes)
                 attention.launch("attention_own", streams * kv_heads, queries, cache, own, out, state, streams, kv_heads, share, attention.strips,
-                                 prompt, own_strips, length, int(not together), threads=128, shared=10368)
-                if together:
-                    blocks = kv_heads * -(-(-(-streams // 16) * share) // warps)
-                    attention.launch("attention_shared", blocks, queries, cache, out, state, streams, kv_heads, share, attention.strips, prompt,
-                                     threads=32 * warps, shared=24576 + 4096 * warps)
+                                 own_strips, now, int(not parts), threads=128, shared=10368)
+                if parts:
+                    blocks = parts * kv_heads * -(-(-(-streams // 16) * share) // warps)
+                    attention.launch("attention_shared", blocks, queries, cache, out, state, streams, kv_heads, share, attention.strips, now,
+                                     parts, part_state, part_out, threads=32 * warps, shared=24576 + 4096 * warps)
+                if parts > 1:
+                    attention.launch("attention_merge", -(-streams * heads // 8), part_state, part_out, out, streams * heads, parts)
                 self.assertLess(np.abs(gpu.download(out, q.shape) - want).max() / np.abs(want).max(), 2e-3)
 
     def test_small_blocks(self):
@@ -71,7 +76,7 @@ class ManyAttentionTest(unittest.TestCase):
 
 
 class ManyTest(unittest.TestCase):
-    def check(self, prompt_length, streams, together, warps=8):
+    def check(self, prompt_length, streams, together, shape=None, parts=None):
         """Feed each stream its own tokens and compare with GpuModel reading the same text alone.
 
         `Many` rounds the activations of the written tokens to 8 bits and GpuModel does not, so in this random model the
@@ -80,14 +85,14 @@ class ManyTest(unittest.TestCase):
         rng = np.random.default_rng(prompt_length)
         prompt, own = rng.integers(0, 384, prompt_length).tolist(), rng.integers(0, 384, (3, streams)).astype(np.int32)
         many = Many(TinyFile(), streams=streams, room=4, context=128, gpu=test_gpu())
-        many.warps = warps
+        many.shape, many.parts = shape, parts
         many.start(prompt, together=together)
         alone = GpuModel(TinyFile(), context=128, gpu=test_gpu())
         alone.forward(prompt)
         got = []
         for tokens in own:
             many.gpu.write(many.next, tokens)
-            many.advance(many.next)
+            many.advance()
             got.append(many.gpu.download(many.all_scores, (streams, 384)))
         errors = []
         for s in sorted({0, 1, streams // 2, streams - 1}):
@@ -100,6 +105,16 @@ class ManyTest(unittest.TestCase):
 
     def test_prompt_read_together(self):
         self.check(prompt_length=45, streams=20, together=True)
+
+    def test_block_shapes(self):
+        for shape in SHAPES:
+            with self.subTest(rows=shape.rows, columns=shape.columns):
+                self.check(prompt_length=20, streams=35, together=True, shape=shape)
+
+    def test_prompt_in_parts(self):
+        for parts in PARTS[1:]:
+            with self.subTest(parts=parts):
+                self.check(prompt_length=45, streams=5, together=True, parts=parts)
 
     def test_prompt_read_by_each_stream(self):
         self.check(prompt_length=45, streams=5, together=False)
@@ -120,7 +135,8 @@ class ManyTest(unittest.TestCase):
         gpu, streams = test_gpu(), 4000
         scores = np.array([1.0, 3.0, 2.0, 0.0] + [-50.0] * 296, np.float32)
         tokens, history = gpu.empty(streams * 4), gpu.empty(streams * 4)
-        gpu.launch("steps.cu", "choose", streams, 64, 64, gpu.upload(scores), tokens, history, 300, 0, 2.0, 7)
+        gpu.launch("steps.cu", "choose", streams, 64, 64, gpu.upload(scores), tokens, history, 300, 0,
+                   gpu.upload(np.array([(0, 0, 7, 2.0)], NOW)), streams)
         seen = np.bincount(gpu.download(history, streams, np.int32), minlength=300)[:4] / streams
         self.assertLess(np.abs(seen - softmax(scores / 2)[:4]).max(), 0.03)
 

@@ -108,15 +108,16 @@ extern "C" __global__ void quantize_super(const float* x, ActSuper* out, int K) 
 
 // ------------------------------------------------------------------------------------------------ matrix multiply
 
-// A CUDA block computes 128 rows x 128 columns with 16 warps. Each warp owns 16 rows x 64 columns.
-// 16 warps x 32 threads x 128 registers is exactly the register memory of one SM, so one block fills an SM.
-#define BLOCK_THREADS 512
+// The part of the result that one CUDA block computes. Each warp owns 16 rows x `tiles` x 8 columns.
+template <int row_strips_, int col_warps_, int tiles_>
+struct Shape {
+    static const int row_strips = row_strips_, col_warps = col_warps_, tiles = tiles_;
+    static const int act_strips = col_warps * tiles, threads = row_strips * 2 * col_warps * 32;
+};
+// 128 rows x 128 columns with 16 warps. 16 warps x 32 threads x 128 registers is exactly the register memory of one SM, so
+// one block fills an SM.
+typedef Shape<4, 2, 8> Wide;
 #define MAX_REGISTERS 128
-#define ROW_WARPS 8
-#define ROW_STRIPS (ROW_WARPS / 2)
-#define COL_WARPS 2
-#define TILES 8                              // 8-column tiles per warp
-#define BLOCK_STRIPS (COL_WARPS * TILES)     // activation strips per block
 
 // 12582912 = 1.5 * 2^23. A float of this size has a step of exactly 1, so for |n| < 2^22 the bit pattern
 // 0x4B400000 + n IS the float 12582912 + n. Starting the tensor core's sum here makes it count in float.
@@ -154,7 +155,7 @@ struct WarpScales {
 };
 
 // 16 rows x 64 columns x 128 weights, scaled after every 32 weights as floats. half is 0 or 1.
-template <int half>
+template <int half, int TILES>
 __device__ __forceinline__ void multiply(float (&sum)[TILES][4], const uint4 (&w)[2], const WarpScales& s,
                                          const ActFine::Half* act, const ActFine::Rest*, int lane) {
     float da[2][4], ma[2][4];
@@ -186,7 +187,7 @@ __device__ __forceinline__ void multiply(float (&sum)[TILES][4], const uint4 (&w
 }
 
 // The same piece, scaled as integers. The minimums of all 256 weights are handled together with the second half.
-template <int half>
+template <int half, int TILES>
 __device__ __forceinline__ void multiply(float (&sum)[TILES][4], const uint4 (&w)[2], const WarpScales& s,
                                          const ActSuper::Half* act, const ActSuper::Rest* rest, int lane) {
     const bool left = lane % 4 < 2;  // columns 0-7 of A see the low parts of the sums, columns 8-15 the high parts
@@ -222,22 +223,22 @@ __device__ __forceinline__ void multiply(float (&sum)[TILES][4], const uint4 (&w
 
 // Shared memory. Weights and activations arrive 128 at a time into three slots: one in use and two on their way.
 // Scales and sums belong to 256 weights and have two slots.
-template <typename Act>
+template <typename Act, typename S>
 struct Shared {
-    struct { typename Act::Half act[BLOCK_STRIPS]; WeightStrip::Half weights[ROW_STRIPS]; } half[3];
-    struct { typename Act::Rest act[BLOCK_STRIPS]; Scales weights[ROW_STRIPS]; } rest[2];
+    struct { typename Act::Half act[S::act_strips]; WeightStrip::Half weights[S::row_strips]; } half[3];
+    struct { typename Act::Rest act[S::act_strips]; Scales weights[S::row_strips]; } rest[2];
 };
 
 // One thread's share of a copy: `count` items that lie `stride` strips apart in VRAM, 16 bytes per thread at a time.
 // Where a thread reads and writes only moves by whole steps, so the positions are worked out once.
-template <typename Item, typename Strip>
+template <typename Item, typename Strip, int threads>
 struct Copy {
     static const int words = sizeof(Item) / sizeof(uint4);
     int item, word;
     const Strip* strip;
     __device__ __forceinline__ Copy() {}
     __device__ __forceinline__ Copy(const Strip* strips, int stride, int count, int turn) {
-        const int i = threadIdx.x + turn * BLOCK_THREADS;
+        const int i = threadIdx.x + turn * threads;
         item = i < count * words ? i / words : -1;
         word = i % words;
         strip = strips + (size_t)item * stride;
@@ -248,34 +249,38 @@ struct Copy {
     }
 };
 
-template <typename Act>
+template <typename Act, typename S>
 struct Fetcher {
     typedef typename Act::Half Half;
     typedef typename Act::Rest Rest;
-    static const int half_turns = (BLOCK_STRIPS * sizeof(Half) / sizeof(uint4) + BLOCK_THREADS - 1) / BLOCK_THREADS;
+    // How often each thread has to copy 16 bytes until everything has been requested.
+    static const int act_turns = (S::act_strips * sizeof(Half) / sizeof(uint4) + S::threads - 1) / S::threads;
+    static const int weight_turns = (S::row_strips * sizeof(WeightStrip::Half) / sizeof(uint4) + S::threads - 1) / S::threads;
     static const bool has_rest = sizeof(Rest) >= sizeof(uint4);
     int nsb;
-    Copy<Half, Act> act_half[half_turns];
-    Copy<Rest, Act> act_rest;
-    Copy<WeightStrip::Half, WeightStrip> weight_half;
-    Copy<Scales, WeightStrip> weight_rest;
+    Copy<Half, Act, S::threads> act_half[act_turns];
+    Copy<Rest, Act, S::threads> act_rest;
+    Copy<WeightStrip::Half, WeightStrip, S::threads> weight_half[weight_turns];
+    Copy<Scales, WeightStrip, S::threads> weight_rest;
 
     __device__ __forceinline__ Fetcher(const WeightStrip* weights, const Act* act, int nsb) : nsb(nsb) {
 #pragma unroll
-        for (int i = 0; i < half_turns; ++i) act_half[i] = Copy<Half, Act>(act, nsb, BLOCK_STRIPS, i);
-        if constexpr (has_rest) act_rest = Copy<Rest, Act>(act, nsb, BLOCK_STRIPS, 0);
-        weight_half = Copy<WeightStrip::Half, WeightStrip>(weights, nsb, ROW_STRIPS, 0);
-        weight_rest = Copy<Scales, WeightStrip>(weights, nsb, ROW_STRIPS, 0);
+        for (int i = 0; i < act_turns; ++i) act_half[i] = Copy<Half, Act, S::threads>(act, nsb, S::act_strips, i);
+        if constexpr (has_rest) act_rest = Copy<Rest, Act, S::threads>(act, nsb, S::act_strips, 0);
+#pragma unroll
+        for (int i = 0; i < weight_turns; ++i) weight_half[i] = Copy<WeightStrip::Half, WeightStrip, S::threads>(weights, nsb, S::row_strips, i);
+        weight_rest = Copy<Scales, WeightStrip, S::threads>(weights, nsb, S::row_strips, 0);
     }
 
     // Request 128 weights, half 0 or 1 of a super-block. slot is where they go.
     template <int half>
-    __device__ __forceinline__ void run(Shared<Act>& shared, int slot, int sb) const {
+    __device__ __forceinline__ void run(Shared<Act, S>& shared, int slot, int sb) const {
         if (sb < nsb) {
             auto& to = shared.half[slot];
 #pragma unroll
-            for (int i = 0; i < half_turns; ++i) act_half[i].run(to.act, sb, half * sizeof(Half));
-            weight_half.run(to.weights, sb, half * sizeof(WeightStrip::Half));
+            for (int i = 0; i < act_turns; ++i) act_half[i].run(to.act, sb, half * sizeof(Half));
+#pragma unroll
+            for (int i = 0; i < weight_turns; ++i) weight_half[i].run(to.weights, sb, half * sizeof(WeightStrip::Half));
             if constexpr (half == 0) {
                 if constexpr (has_rest) act_rest.run(shared.rest[sb % 2].act, sb, 2 * sizeof(Half));
                 weight_rest.run(shared.rest[sb % 2].weights, sb, 2 * sizeof(WeightStrip::Half));
@@ -290,7 +295,7 @@ struct Fetcher {
 #define COLUMNS_FIRST 1
 #endif
 
-template <int half, typename Now, typename Rest>
+template <int half, int TILES, typename Now, typename Rest>
 __device__ __forceinline__ void step(float (&sum)[TILES][4], const Now& now, const Rest& rest, const WarpScales& scales,
                                      int row_warp, int first_tile, int lane) {
     const WeightStrip::Half& strip = now.weights[row_warp / 2];
@@ -299,20 +304,20 @@ __device__ __forceinline__ void step(float (&sum)[TILES][4], const Now& now, con
 }
 
 // weights is [row strip][super-block], act is [column strip][super-block], dst is [column][row].
-// M and N must be multiples of 128. The host pads.
-template <typename Act>
+// M and N must be multiples of the block's rows and columns. The host pads.
+template <typename S, typename Act>
 __device__ __forceinline__ void mul_mat(const WeightStrip* weights, const Act* act, float* dst, int M, int N, int K) {
-    Shared<Act>& shared = *(Shared<Act>*)shared_memory;
+    Shared<Act, S>& shared = *(Shared<Act, S>*)shared_memory;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nsb = K / K_SB;
-    const int row_warp = warp / COL_WARPS, tile = row_warp % 2, first_tile = warp % COL_WARPS * TILES;
-    const int row_blocks = M / (ROWS_STRIP * ROW_STRIPS), col_blocks = N / (COLS_STRIP * BLOCK_STRIPS);
-    const int row_strip = (COLUMNS_FIRST ? blockIdx.x / col_blocks : blockIdx.x % row_blocks) * ROW_STRIPS;
-    const int col_strip = (COLUMNS_FIRST ? blockIdx.x % col_blocks : blockIdx.x / row_blocks) * BLOCK_STRIPS;
+    const int row_warp = warp / S::col_warps, tile = row_warp % 2, first_tile = warp % S::col_warps * S::tiles;
+    const int row_blocks = M / (ROWS_STRIP * S::row_strips), col_blocks = N / (COLS_STRIP * S::act_strips);
+    const int row_strip = (COLUMNS_FIRST ? blockIdx.x / col_blocks : blockIdx.x % row_blocks) * S::row_strips;
+    const int col_strip = (COLUMNS_FIRST ? blockIdx.x % col_blocks : blockIdx.x / row_blocks) * S::act_strips;
     weights += (size_t)row_strip * nsb;
     act += (size_t)col_strip * nsb;
 
-    float sum[TILES][4] = {};
-    const Fetcher<Act> fetch(weights, act, nsb);
+    float sum[S::tiles][4] = {};
+    const Fetcher<Act, S> fetch(weights, act, nsb);
     fetch.template run<0>(shared, 0, 0);
     fetch.template run<1>(shared, 1, 0);
 
@@ -336,7 +341,7 @@ __device__ __forceinline__ void mul_mat(const WeightStrip* weights, const Act* a
     }
 
 #pragma unroll
-    for (int t = 0; t < TILES; ++t)
+    for (int t = 0; t < S::tiles; ++t)
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const int row = row_strip * ROWS_STRIP + row_warp * 16 + 8 * (l / 2) + lane / 4;
@@ -346,11 +351,19 @@ __device__ __forceinline__ void mul_mat(const WeightStrip* weights, const Act* a
 }
 
 extern "C" __global__ __maxnreg__(MAX_REGISTERS) void mul_mat_i2f(const WeightStrip* w, const ActFine* x, float* dst, int M, int N, int K) {
-    mul_mat(w, x, dst, M, N, K);
+    mul_mat<Wide>(w, x, dst, M, N, K);
 }
 extern "C" __global__ __maxnreg__(MAX_REGISTERS) void mul_mat_super(const WeightStrip* w, const ActSuper* x, float* dst, int M, int N, int K) {
-    mul_mat(w, x, dst, M, N, K);
+    mul_mat<Wide>(w, x, dst, M, N, K);
+}
+
+// Smaller blocks of 32 columns, for the few vectors of one step of many answers. Several of them share an SM.
+extern "C" __global__ __maxnreg__(MAX_REGISTERS) void mul_mat_narrow(const WeightStrip* w, const ActSuper* x, float* dst, int M, int N, int K) {
+    if (blockDim.x == 256) mul_mat<Shape<4, 1, 4>>(w, x, dst, M, N, K);
+    if (blockDim.x == 128) mul_mat<Shape<2, 1, 4>>(w, x, dst, M, N, K);
 }
 
 // engine/prefill.py launches the kernels with these numbers.
-static_assert(sizeof(Shared<ActFine>) == 90144 && sizeof(Shared<ActSuper>) == 82944, "update engine/prefill.py");
+static_assert(sizeof(Shared<ActFine, Wide>) == 90144 && sizeof(Shared<ActSuper, Wide>) == 82944, "update engine/prefill.py");
+static_assert(sizeof(Shared<ActSuper, Shape<4, 1, 4>>) == 42240 && sizeof(Shared<ActSuper, Shape<2, 1, 4>>) == 27904,
+              "update engine/prefill.py");
